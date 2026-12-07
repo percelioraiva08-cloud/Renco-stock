@@ -1,0 +1,10 @@
+{
+  "webAppUrl": "https://script.google.com/macros/s/AKfycbzZFrIhIB5ZoKPCIhyuVPtNC2BT1zNjxxmboGsn9_2Gs4fYcXj5BrKJhJJusqkzXjMVBA/exec",
+  "warehouseUrls": {
+    "PEMBA": "https://script.google.com/macros/s/AKfycbzZFrIhIB5ZoKPCIhyuVPtNC2BT1zNjxxmboGsn9_2Gs4fYcXj5BrKJhJJusqkzXjMVBA/exec",
+    "AFUNGI": "https://script.google.com/macros/s/AKfycbyaRk6Rhfr0mjD-rAketp4kBXc389Cpce9VCbF7Pa1quItGN64itfUfOxS5-pAc2Pwu/exec",
+    "MAPUTO": "https://script.google.com/macros/s/AKfycbx_AH2PDxpFCgep0lPs4xOGlrV131K7LU63rehLZdi4-SC752MgPY2muMXasmZcbTluAw/exec"
+  },
+  "maintenanceMode": false,
+  "maintenanceMessage": ""
+}

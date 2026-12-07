@@ -1,0 +1,6 @@
+{
+  "name": "RENCO MOÇAMBIQUE - Gestão de Stock",
+  "description": "Sistema PWA de Gestão de Stock e Logística para a RENCO Moçambique | Armazéns Pemba, Afungi e Maputo com sincronização Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

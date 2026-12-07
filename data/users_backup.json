@@ -1,0 +1,40 @@
+[
+  {
+    "id": "usr-admin-master",
+    "username": "praiva",
+    "nome": "Percélio Raiva (Administrador)",
+    "email": "percelio.raiva@renco.it",
+    "password": "Jhonatan13",
+    "funcao": "ADMIN",
+    "cargo": "Gestor Geral de Armazém & TI",
+    "departamento": "Direção de Projeto 8900",
+    "status": "ATIVO",
+    "createdAt": "2026-01-01T08:00:00.000Z",
+    "lastLogin": "2026-10-21T09:46:35.976Z"
+  },
+  {
+    "id": "usr-admin-alias",
+    "username": "admin",
+    "nome": "Percélio Raiva",
+    "email": "percelio.raiva@renco.it",
+    "password": "admin",
+    "funcao": "ADMIN",
+    "cargo": "Warehouse Manager",
+    "departamento": "Direção de Projeto 8900",
+    "status": "ATIVO",
+    "createdAt": "2026-01-01T08:00:00.000Z",
+    "lastLogin": "2026-10-03T08:07:52.562Z"
+  },
+  {
+    "id": "usr-1790854530527-ien6",
+    "username": "anania",
+    "nome": "ANANIA",
+    "email": "",
+    "password": "123",
+    "funcao": "OPERADOR",
+    "cargo": "Fiel de Armazém",
+    "departamento": "Armazém - Pemba",
+    "status": "ATIVO",
+    "createdAt": "2026-10-01T11:35:30.527Z"
+  }
+]

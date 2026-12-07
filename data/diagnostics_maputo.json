@@ -1,0 +1,77 @@
+[
+  {
+    "timestamp": "2026-10-28T06:31:42.253Z",
+    "warehouse": "MAPUTO",
+    "overallHealth": "WARNING",
+    "permissionStatus": {
+      "status": "TIMEOUT",
+      "message": "Falha de rede ou timeout ao contactar Google Apps Script: This operation was aborted",
+      "targetUrl": "https://script.google.com/macros/s/AKfycbxYwkuo1-_G6H4v0I6FHLqcL6u09I09fz1EkophyFmHOS_pFZYZqs_s3GI67TmQ13Gi0A/exec",
+      "isDedicatedUrl": false,
+      "detectedIssue": "This operation was aborted",
+      "actionableFix": "Verifique a ligação à internet ou teste o URL diretamente no navegador para confirmar que a folha responde em menos de 12 segundos."
+    },
+    "structuralIntegrity": {
+      "status": "OK",
+      "totalStocks": 0,
+      "totalEntradas": 0,
+      "totalSaidas": 0,
+      "totalRda": 0,
+      "inconsistenciesCount": 0,
+      "inconsistencies": []
+    },
+    "filesStatus": {
+      "jsonDbExists": true,
+      "jsonDbSizeKB": 370,
+      "jsonDbPath": "database_maputo.json",
+      "excelExists": true,
+      "excelSizeKB": 475,
+      "excelPath": "ficheiro_principal_stock_maputo.xlsx",
+      "lastModified": "2026-10-28T06:19:48.333Z"
+    },
+    "logs": [
+      {
+        "time": "2026-10-28T06:31:29.864Z",
+        "level": "INFO",
+        "title": "Iniciando Auditoria de Diagnóstico para Armazém Maputo (Sede Central)",
+        "details": "Verificação profunda de permissões Google Sheets, ficheiro mestre e integridade estrutural."
+      },
+      {
+        "time": "2026-10-28T06:31:29.864Z",
+        "level": "WARN",
+        "title": "A utilizar URL Global / Fallback",
+        "details": "Não há URL específica em warehouseUrls.MAPUTO. A utilizar URL geral: https://script.google.com/macros/s/AKfycbxYwkuo1-_G6H4v0I6FHLqcL6u09I09fz1EkophyFmHOS_pFZYZqs_s3GI67TmQ13Gi0A/exec"
+      },
+      {
+        "time": "2026-10-28T06:31:29.864Z",
+        "level": "INFO",
+        "title": "Sondagem de Permissões Google Apps Script",
+        "details": "Enviando requisição de teste para: https://script.google.com/macros/s/AKfycbxYwkuo1-_G6H4v0I6FHLqcL6u09I09fz1EkophyFmHOS_pFZYZqs_s3GI67TmQ13Gi0A/exec"
+      },
+      {
+        "time": "2026-10-28T06:31:41.868Z",
+        "level": "ERROR",
+        "title": "Timeout ou Erro de Conexão",
+        "details": "Falha de rede ou timeout ao contactar Google Apps Script: This operation was aborted"
+      },
+      {
+        "time": "2026-10-28T06:31:42.252Z",
+        "level": "SUCCESS",
+        "title": "Integridade Estrutural Perfeita",
+        "details": "Nenhuma inconsistência impeditiva encontrada nos 0 stocks e 0 RDAs de MAPUTO."
+      },
+      {
+        "time": "2026-10-28T06:31:42.253Z",
+        "level": "INFO",
+        "title": "Auditoria de Ficheiros Físicos",
+        "details": "JSON (database_maputo.json): 370 KB. Excel (ficheiro_principal_stock_maputo.xlsx): 475 KB."
+      },
+      {
+        "time": "2026-10-28T06:31:42.253Z",
+        "level": "WARN",
+        "title": "Diagnóstico Final: Atenção Necessária",
+        "details": "O sistema está a operar em modo fallback local ou com inconsistências estruturais que requerem atenção."
+      }
+    ]
+  }
+]

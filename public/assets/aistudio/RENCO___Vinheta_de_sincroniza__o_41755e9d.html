@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RENCO – Sincronização</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@1,900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b0b10;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10}}
+:root[data-theme="dark"]{--bg:#0b0b10}
+html,body{height:100%;margin:0}
+body{background:radial-gradient(circle at 50% 50%,#1f140d 0%,var(--bg) 65%);display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden}
+.wrap{display:flex;flex-direction:column;align-items:center;width:min(80vw,640px);contain:layout style}
+.logo{display:flex;font:italic 900 clamp(48px,16vw,150px)/1 Montserrat,"Arial Black",sans-serif;letter-spacing:-.04em}
+.l{display:inline-block;padding:0 .07em;background-clip:text;-webkit-background-clip:text;color:transparent;-webkit-text-fill-color:transparent;animation:wave 1.6s ease-in-out infinite;will-change:transform,opacity;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+.R{background-image:linear-gradient(135deg,#ff4d00,#ff8a00)}
+.E{background-image:linear-gradient(135deg,#ff5a00,#ffa000);animation-delay:.15s}
+.N{background-image:linear-gradient(135deg,#ff6a00,#ffb300);animation-delay:.3s}
+.C{background-image:linear-gradient(135deg,#ff8200,#ffc400);animation-delay:.45s}
+.O{background-image:linear-gradient(135deg,#ff9800,#ffd54a);animation-delay:.6s}
+.track{position:relative;width:100%;height:6px;border-radius:3px;margin-top:22px;background:rgba(255,255,255,.08);overflow:hidden}
+.fill{position:absolute;inset:0;border-radius:3px;background:linear-gradient(90deg,#ff4d00,#ffd54a);transform-origin:left;will-change:transform;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+.sweep{width:35%;animation:sweep 1.4s cubic-bezier(.65,0,.35,1) infinite}
+.det{transform:scaleX(0);transition:transform .4s ease}
+.status{margin-top:18px;color:#c9c9d1;font:600 14px/1 Montserrat,Arial,sans-serif;letter-spacing:.12em;text-transform:uppercase}
+.dots span{animation:dot 1.2s infinite;opacity:.2;will-change:opacity}
+.dots span:nth-child(2){animation-delay:.2s}.dots span:nth-child(3){animation-delay:.4s}
+@keyframes wave{0%,60%,100%{transform:translate3d(0,0,0);opacity:.55}30%{transform:translate3d(0,-12%,0);opacity:1}}
+@keyframes sweep{0%{transform:translate3d(-100%,0,0)}100%{transform:translate3d(290%,0,0)}}
+@keyframes dot{0%,100%{opacity:.2}40%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.l,.sweep,.dots span{animation:none;opacity:1}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="logo"><span class="l R">R</span><span class="l E">E</span><span class="l N">N</span><span class="l C">C</span><span class="l O">O</span></div>
+  <div class="track"><div class="fill sweep" id="fill"></div></div>
+  <div class="status"><span id="txt">A sincronizar</span><span class="dots"><span>.</span><span>.</span><span>.</span></span></div>
+</div>
+<script>
+/* Opcional, para ligar ao app:
+   setStatus("A enviar dados")  -> muda o texto
+   setProgress(0..100)          -> barra com percentagem real
+   setProgress(null)            -> volta ao modo contínuo */
+function setStatus(t){document.getElementById('txt').textContent=t}
+function setProgress(p){
+  const f=document.getElementById('fill');
+  if(p==null){f.className='fill sweep';f.style.transform='';return}
+  f.className='fill det';
+  f.style.transform='scaleX('+Math.max(0,Math.min(100,p))/100+')';
+}
+</script>
+</body>
+</html>

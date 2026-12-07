@@ -1,0 +1,54 @@
+[
+  {
+    "id": "log-1792576071097-c3zm",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userRole": "ADMIN",
+    "action": "Encerramento de Sessão",
+    "actionType": "LOGOUT",
+    "details": "Utilizador Percélio Raiva (Administrador) terminou a sua sessão.",
+    "timestamp": "2026-10-21T09:47:51.097Z",
+    "userUsername": "praiva",
+    "serverTime": "2026-10-21T09:47:51.097Z",
+    "origin": "online"
+  },
+  {
+    "id": "log-1792575995995-y6tf",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userRole": "ADMIN",
+    "action": "Início de Sessão",
+    "actionType": "LOGIN",
+    "details": "Utilizador Percélio Raiva (Administrador) (praiva) autenticou-se com sucesso com permissão ADMIN.",
+    "timestamp": "2026-10-21T09:46:35.996Z",
+    "userUsername": "praiva",
+    "serverTime": "2026-10-21T09:46:35.996Z",
+    "origin": "online"
+  },
+  {
+    "id": "log-1792575985442-q1cn",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userRole": "ADMIN",
+    "action": "Encerramento de Sessão",
+    "actionType": "LOGOUT",
+    "details": "Utilizador Percélio Raiva (Administrador) terminou a sua sessão.",
+    "timestamp": "2026-10-21T09:46:25.442Z",
+    "userUsername": "praiva",
+    "serverTime": "2026-10-21T09:46:25.442Z",
+    "origin": "online"
+  },
+  {
+    "id": "log-1792575902631-oyue",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userRole": "ADMIN",
+    "action": "Início de Sessão",
+    "actionType": "LOGIN",
+    "details": "Utilizador Percélio Raiva (Administrador) (praiva) autenticou-se com sucesso com permissão ADMIN.",
+    "timestamp": "2026-10-21T09:45:02.631Z",
+    "userUsername": "praiva",
+    "serverTime": "2026-10-21T09:45:02.631Z",
+    "origin": "online"
+  }
+]

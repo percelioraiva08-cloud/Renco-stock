@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 200" width="500" height="200">
+  <!-- Solid Safety Orange Background of official RENCO brand -->
+  <rect width="500" height="200" fill="#FF5500" />
+
+  <!-- RENCO trademark typography slanted by -11 degrees -->
+  <g transform="skewX(-11) translate(40, 0)">
+    <!-- Letter R -->
+    <path d="M 85 68 L 132 68 C 148 68 158 76 158 90 C 158 103 148 111 133 112 L 157 142 L 133 142 L 112 115 L 103 115 L 103 142 L 85 142 Z M 103 83 L 103 100 L 129 100 C 137 100 140 96 140 91 C 140 86 137 83 129 83 Z" fill="#FFFFFF" />
+    <!-- Detached notch / block in R vertical stem (RENCO trademark accent) -->
+    <rect x="73" y="117" width="18" height="25" fill="#FFFFFF" />
+
+    <!-- Letter E -->
+    <path d="M 162 68 L 210 68 L 210 83 L 180 83 L 180 97 L 206 97 L 206 112 L 180 112 L 180 127 L 211 127 L 211 142 L 162 142 Z" fill="#FFFFFF" />
+
+    <!-- Letter N -->
+    <path d="M 218 68 L 236 68 L 261 113 L 261 68 L 278 68 L 278 142 L 260 142 L 235 97 L 235 142 L 218 142 Z" fill="#FFFFFF" />
+
+    <!-- Letter C -->
+    <path d="M 334 84 C 328 73 317 67 304 67 C 285 67 271 82 271 105 C 271 128 285 143 304 143 C 318 143 328 137 334 126 L 319 116 C 316 123 311 128 304 128 C 295 128 288 119 288 105 C 288 91 295 82 304 82 C 311 82 315 87 318 94 Z" fill="#FFFFFF" />
+
+    <!-- Letter O -->
+    <path d="M 368 67 C 347 67 333 82 333 105 C 333 128 347 143 368 143 C 389 143 403 128 403 105 C 403 82 389 67 368 67 Z M 368 82 C 378 82 385 91 385 105 C 385 119 378 128 368 128 C 358 128 351 119 351 105 C 351 91 358 82 368 82 Z" fill="#FFFFFF" />
+  </g>
+</svg>

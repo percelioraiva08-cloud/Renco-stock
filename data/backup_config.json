@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "intervalHours": 6,
+  "maxBackups": 5,
+  "lastRun": "2026-11-14T07:00:30.061Z",
+  "nextRun": "2026-11-14T13:00:30.061Z"
+}

@@ -1,0 +1,139 @@
+{
+  "entities": {
+    "StockItem": {
+      "title": "Stock Item",
+      "description": "Material or equipment spare part stored in warehouse inventory",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique record key or Part Number" },
+        "PART_NUMBER": { "type": "string" },
+        "DESCRIPTION": { "type": "string" },
+        "BRAND": { "type": "string" },
+        "LOCATION": { "type": "string" },
+        "CATEGORIA": { "type": "string" },
+        "INPUT": { "type": "number" },
+        "OUTPUT": { "type": "number" },
+        "STOCK": { "type": "number" },
+        "UN_M": { "type": "string" },
+        "STATUS": { "type": "string" },
+        "UNIT_PRICE_MZN": { "type": "number" },
+        "TOTAL_PRICE_MZN": { "type": "number" },
+        "UNIT_PRICE_EUR": { "type": "number" },
+        "TOTAL_PRICE_EUR": { "type": "number" },
+        "SUPPLIER": { "type": "string" },
+        "CROSS_REFERENCE": { "type": "string" },
+        "OBSERVATIONS": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["PART_NUMBER", "DESCRIPTION", "LOCATION"]
+    },
+    "EntradaRecord": {
+      "title": "Entrada Record",
+      "description": "Stock reception movement log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "DATE": { "type": "string" },
+        "GUIA_FATURA": { "type": "string" },
+        "PART_NUMBER": { "type": "string" },
+        "DESCRIPTION": { "type": "string" },
+        "QTD": { "type": "number" },
+        "LOCATION": { "type": "string" },
+        "SUPPLIER": { "type": "string" },
+        "PROJECT": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "SaidaRecord": {
+      "title": "Saida Record",
+      "description": "Stock dispatch movement log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "DATE": { "type": "string" },
+        "ORDEM_TRABALHO": { "type": "string" },
+        "REQUESTOR": { "type": "string" },
+        "FLEET_NO": { "type": "string" },
+        "PART_NUMBER": { "type": "string" },
+        "DESCRIPTION": { "type": "string" },
+        "QTD": { "type": "number" },
+        "LOCATION": { "type": "string" },
+        "TIPO_MANUTENCAO": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "RDARecord": {
+      "title": "RDA Record",
+      "description": "Material purchase request (Requisição de Aprovisionamento)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "NO_RDA": { "type": "string" },
+        "RDA_DATE": { "type": "string" },
+        "REQUESTOR": { "type": "string" },
+        "PART_NUMBER": { "type": "string" },
+        "DESCRIPTION": { "type": "string" },
+        "QTD_REQUESTED": { "type": "number" },
+        "QTD_RECEIVED": { "type": "number" },
+        "STATUS": { "type": "string" },
+        "LOCATION": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "AppUser": {
+      "title": "Application User",
+      "description": "User profile and credentials",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "username": { "type": "string" },
+        "nome": { "type": "string" },
+        "email": { "type": "string" },
+        "funcao": { "type": "string" },
+        "cargo": { "type": "string" },
+        "armazemAcesso": { "type": "string" },
+        "lastLogin": { "type": "string", "format": "date-time" }
+      }
+    },
+    "WarehouseSyncState": {
+      "title": "Warehouse Sync State",
+      "description": "Live sync status per warehouse node",
+      "type": "object",
+      "properties": {
+        "warehouseId": { "type": "string", "enum": ["PEMBA", "AFUNGI", "MAPUTO"] },
+        "lastSyncTimestamp": { "type": "string", "format": "date-time" },
+        "totalStocks": { "type": "number" },
+        "totalEntradas": { "type": "number" },
+        "totalSaidas": { "type": "number" },
+        "totalRda": { "type": "number" },
+        "status": { "type": "string" }
+      }
+    }
+  },
+  "firestore": {
+    "/stocks/{stockId}": {
+      "schema": { "$ref": "#/entities/StockItem" },
+      "description": "Master stock inventory documents"
+    },
+    "/entradas/{entradaId}": {
+      "schema": { "$ref": "#/entities/EntradaRecord" },
+      "description": "Stock reception records"
+    },
+    "/saidas/{saidaId}": {
+      "schema": { "$ref": "#/entities/SaidaRecord" },
+      "description": "Stock issue records"
+    },
+    "/rda/{rdaId}": {
+      "schema": { "$ref": "#/entities/RDARecord" },
+      "description": "Material request records"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/AppUser" },
+      "description": "Registered system user accounts"
+    },
+    "/warehouse_sync/{warehouseId}": {
+      "schema": { "$ref": "#/entities/WarehouseSyncState" },
+      "description": "Multi-warehouse live synchronization state"
+    }
+  }
+}

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RENCO – Vinheta</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@1,900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b0b10;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10}}
+:root[data-theme="dark"]{--bg:#0b0b10}
+html,body{height:100%;margin:0}
+body{background:radial-gradient(circle at 50% 50%,#1f140d 0%,var(--bg) 65%);display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;cursor:pointer}
+.wrap{display:flex;flex-direction:column;align-items:center;contain:layout style}
+.logo{display:flex;font:italic 900 clamp(60px,20vw,200px)/1 Montserrat,"Arial Black",sans-serif;letter-spacing:-.04em}
+.l{position:relative;display:inline-block;padding:0 .07em;opacity:0;background-clip:text;-webkit-background-clip:text;color:transparent;-webkit-text-fill-color:transparent;will-change:transform,opacity;backface-visibility:hidden;-webkit-backface-visibility:hidden;transform:translateZ(0)}
+.R{z-index:9;background-image:linear-gradient(135deg,#ff4d00,#ff8a00)}
+.E{z-index:4;background-image:linear-gradient(135deg,#ff5a00,#ffa000)}
+.N{z-index:3;background-image:linear-gradient(135deg,#ff6a00,#ffb300)}
+.C{z-index:2;background-image:linear-gradient(135deg,#ff8200,#ffc400)}
+.O{z-index:1;background-image:linear-gradient(135deg,#ff9800,#ffd54a)}
+.bar{height:6px;width:100%;border-radius:3px;margin-top:14px;background:linear-gradient(90deg,#ff4d00,#ffd54a);transform:scaleX(0) translateZ(0);transform-origin:left;will-change:transform;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+.hint{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom,0px));color:#8a8a93;font:12px Arial,sans-serif;opacity:0;will-change:opacity}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="logo"><span class="l R">R</span><span class="l E">E</span><span class="l N">N</span><span class="l C">C</span><span class="l O">O</span></div>
+  <div class="bar"></div>
+</div>
+<div class="hint">Toque para repetir</div>
+<script>
+const $=s=>document.querySelector(s);
+function play(){
+  document.getAnimations().forEach(a=>a.cancel());
+  // Agrupa todas as leituras de layout antes de iniciar animações (evita layout thrashing)
+  const logoEl=$('.logo'), rEl=$('.R'), barEl=$('.bar'), hintEl=$('.hint');
+  const lr=logoEl.getBoundingClientRect(), rr=rEl.getBoundingClientRect();
+  const off=(lr.left+lr.width/2)-(rr.left+rr.width/2);
+  const rc=rr.left+rr.width/2;
+  const others=['.E','.N','.C','.O'].map(s=>{
+    const el=$(s), r=el.getBoundingClientRect();
+    return {el,dx:rc-(r.left+r.width/2)};
+  });
+  const io='cubic-bezier(.65,0,.25,1)';
+  requestAnimationFrame(()=>{
+    rEl.animate([
+      {opacity:0,transform:`translate3d(${off}px,0,0) scale(2.3)`,easing:'cubic-bezier(.2,1.2,.4,1)'},
+      {opacity:1,transform:`translate3d(${off}px,0,0) scale(2.8)`,offset:.32},
+      {opacity:1,transform:`translate3d(${off}px,0,0) scale(2.8)`,offset:.57,easing:io},
+      {opacity:1,transform:'translate3d(0,0,0) scale(1)'}
+    ],{duration:2800,fill:'both'});
+    others.forEach(({el,dx})=>{
+      el.animate([
+        {opacity:0,transform:`translate3d(${dx}px,0,0)`},
+        {opacity:1,transform:`translate3d(${dx*.8}px,0,0)`,offset:.22},
+        {opacity:1,transform:'translate3d(0,0,0)'}
+      ],{duration:1000,delay:2900,easing:'cubic-bezier(.3,.7,.2,1)',fill:'both'});
+    });
+    barEl.animate([{transform:'scaleX(0) translateZ(0)'},{transform:'scaleX(1) translateZ(0)'}],{duration:900,delay:4000,easing:'ease',fill:'both'});
+    hintEl.animate([{opacity:0},{opacity:1}],{duration:600,delay:4900,fill:'both'});
+  });
+}
+document.body.addEventListener('click',play);
+(document.fonts&&document.fonts.ready?document.fonts.ready:Promise.resolve()).then(()=>setTimeout(play,150));
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+node_modules
+.git
+.aistudio
+*.log
+.env
+.env.*
+!.env.example
+data/backups
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/master_stock_database.json
+data/database_*.json
+data/ficheiro_principal_stock_*.xlsx
