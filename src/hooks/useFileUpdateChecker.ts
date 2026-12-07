@@ -141,10 +141,12 @@ export function useFileUpdateChecker(
     isApplyingRef.current = true;
     setIsApplying(true);
     try {
-      let statusBefore: MasterFileStatus | null = null;
-      try {
-        statusBefore = await sheetsService.fetchMasterDatabaseStatus(true);
-      } catch {}
+      let statusBefore: MasterFileStatus | null = targetStatus || null;
+      if (!statusBefore) {
+        try {
+          statusBefore = await sheetsService.fetchMasterDatabaseStatus(true);
+        } catch {}
+      }
 
       // Garante que uma mutação local iniciada durante o pedido não é revertida
       const lastLocalMutation = sheetsService.getLastLocalDbMutationMs();
@@ -325,12 +327,12 @@ export function useFileUpdateChecker(
       console.warn("[SSE Connection Error]:", e);
     }
 
-    // Ciclo de verificação silencioso de reserva a cada 30 segundos (SSE já garante atualização imediata)
+    // Ciclo de verificação silencioso de reserva a cada 60 segundos (SSE já garante atualização imediata)
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
         checkForUpdatesRef.current(true);
       }
-    }, 30000);
+    }, 60000);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {

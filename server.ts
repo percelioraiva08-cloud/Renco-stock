@@ -1,8 +1,10 @@
 import express from 'express';
 import type { Request, Response } from 'express';
+import compression from 'compression';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import zlib from 'zlib';
 import crypto from 'crypto';
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
@@ -726,6 +728,19 @@ function generateMasterExcelFile(db: any, targetFilePath: string): boolean {
 
 async function startServer() {
   const app = express();
+  // Compressão gzip para respostas JSON, HTML, JS e CSS (reduz payload de ~16MB para ~1.1MB)
+  app.use(
+    compression({
+      level: 4,
+      threshold: 1024,
+      filter: (req: Request, res: Response) => {
+        if (req.headers['x-no-compression']) return false;
+        const ct = String(res.getHeader('Content-Type') || '');
+        if (ct.includes('text/event-stream')) return false;
+        return compression.filter(req, res);
+      },
+    })
+  );
   let port = 3000;
   let host = '0.0.0.0';
   let hasExplicitCliPort = false;
@@ -831,7 +846,12 @@ async function startServer() {
     });
   }
 
-  // Helper para ler a base de dados de um armazém específico
+  // Cache em memória para bases de dados por armazém (evita ler e fazer JSON.parse de 8MB+ do disco em cada pedido)
+  const warehouseDataCache = new Map<'PEMBA' | 'AFUNGI' | 'MAPUTO', { mtimeMs: number; data: any }>();
+  let partitionFlushTimer: NodeJS.Timeout | null = null;
+  let pendingPartitionPayloads: { pemba: any; afungi: any; maputo: any } | null = null;
+
+  // Helper para ler a base de dados de um armazém específico (com cache em RAM)
   function getWarehouseData(whKey: string): any {
     const key = (String(whKey || 'PEMBA').toUpperCase() === 'AFUNGI'
       ? 'AFUNGI'
@@ -839,11 +859,19 @@ async function startServer() {
       ? 'MAPUTO'
       : 'PEMBA') as 'PEMBA' | 'AFUNGI' | 'MAPUTO';
     const config = (WAREHOUSES as any)[key] || WAREHOUSES.PEMBA;
+    const cached = warehouseDataCache.get(key);
+    if (cached && pendingPartitionPayloads) {
+      return cached.data;
+    }
     if (fs.existsSync(config.dbFile)) {
       try {
+        const stat = fs.statSync(config.dbFile);
+        if (cached && cached.mtimeMs === stat.mtimeMs) {
+          return cached.data;
+        }
         const raw = fs.readFileSync(config.dbFile, 'utf-8');
         const parsed = JSON.parse(raw);
-        return {
+        const normalized = {
           ...parsed,
           warehouse: key,
           stocks: stampWarehouseItems(parsed.stocks || [], key, 'STOCKS'),
@@ -851,14 +879,19 @@ async function startServer() {
           saidas: stampWarehouseItems(parsed.saidas || [], key, 'SAIDA'),
           rda: stampWarehouseItems(parsed.rda || [], key, 'RDA'),
         };
+        warehouseDataCache.set(key, { mtimeMs: stat.mtimeMs, data: normalized });
+        return normalized;
       } catch (e) {
         console.warn(`[getWarehouseData] Falha ao ler ${config.dbFile}:`, e);
       }
     }
+    if (cached) {
+      return cached.data;
+    }
     // Fallback dinâmico: extrair do master respeitando warehouse_id explícito antes da localização
     const master = getCachedOrFreshMasterData()?.parsed || {};
     const filterFn = (item: any) => determineRecordWarehouse(item, 'PEMBA') === key;
-    return {
+    const fallback = {
       stocks: stampWarehouseItems((master.stocks || []).filter(filterFn), key, 'STOCKS'),
       entradas: stampWarehouseItems((master.entradas || []).filter(filterFn), key, 'ENTRADAS'),
       saidas: stampWarehouseItems((master.saidas || []).filter(filterFn), key, 'SAIDA'),
@@ -876,9 +909,11 @@ async function startServer() {
       fixedAt: new Date().toISOString(),
       warehouse: key,
     };
+    warehouseDataCache.set(key, { mtimeMs: Date.now(), data: fallback });
+    return fallback;
   }
 
-  // Particiona e grava em tempo real a base Master nas 3 bases dedicadas de armazém
+  // Particiona a base Master em memória de imediato e grava os 3 ficheiros de armazém em disco de forma assíncrona (não bloqueante)
   function partitionMasterToWarehouses(masterDb: any) {
     try {
       const split = (whKey: 'PEMBA' | 'AFUNGI' | 'MAPUTO', fileName: string) => {
@@ -906,10 +941,45 @@ async function startServer() {
       const pemba = split('PEMBA', path.basename(WAREHOUSES.PEMBA.excelFile));
       const afungi = split('AFUNGI', path.basename(WAREHOUSES.AFUNGI.excelFile));
       const maputo = split('MAPUTO', path.basename(WAREHOUSES.MAPUTO.excelFile));
+      const nowMs = Date.now();
 
-      fs.writeFileSync(WAREHOUSES.PEMBA.dbFile, JSON.stringify(pemba), 'utf-8');
-      fs.writeFileSync(WAREHOUSES.AFUNGI.dbFile, JSON.stringify(afungi), 'utf-8');
-      fs.writeFileSync(WAREHOUSES.MAPUTO.dbFile, JSON.stringify(maputo), 'utf-8');
+      warehouseDataCache.set('PEMBA', { mtimeMs: nowMs, data: pemba });
+      warehouseDataCache.set('AFUNGI', { mtimeMs: nowMs, data: afungi });
+      warehouseDataCache.set('MAPUTO', { mtimeMs: nowMs, data: maputo });
+      pendingPartitionPayloads = { pemba, afungi, maputo };
+
+      if (partitionFlushTimer) clearTimeout(partitionFlushTimer);
+      partitionFlushTimer = setTimeout(() => {
+        const batch = pendingPartitionPayloads;
+        pendingPartitionPayloads = null;
+        partitionFlushTimer = null;
+        if (!batch) return;
+        Promise.all([
+          fs.promises.writeFile(WAREHOUSES.PEMBA.dbFile, JSON.stringify(batch.pemba), 'utf-8').then(() => {
+            try {
+              const s = fs.statSync(WAREHOUSES.PEMBA.dbFile);
+              warehouseDataCache.set('PEMBA', { mtimeMs: s.mtimeMs, data: batch.pemba });
+            } catch {}
+            fileMetaCache.delete(WAREHOUSES.PEMBA.dbFile);
+          }),
+          fs.promises.writeFile(WAREHOUSES.AFUNGI.dbFile, JSON.stringify(batch.afungi), 'utf-8').then(() => {
+            try {
+              const s = fs.statSync(WAREHOUSES.AFUNGI.dbFile);
+              warehouseDataCache.set('AFUNGI', { mtimeMs: s.mtimeMs, data: batch.afungi });
+            } catch {}
+            fileMetaCache.delete(WAREHOUSES.AFUNGI.dbFile);
+          }),
+          fs.promises.writeFile(WAREHOUSES.MAPUTO.dbFile, JSON.stringify(batch.maputo), 'utf-8').then(() => {
+            try {
+              const s = fs.statSync(WAREHOUSES.MAPUTO.dbFile);
+              warehouseDataCache.set('MAPUTO', { mtimeMs: s.mtimeMs, data: batch.maputo });
+            } catch {}
+            fileMetaCache.delete(WAREHOUSES.MAPUTO.dbFile);
+          }),
+        ]).catch((err) => {
+          console.warn('[partitionMasterToWarehouses Async Flush] Erro:', err);
+        });
+      }, 250);
     } catch (err) {
       console.warn('[partitionMasterToWarehouses] Erro:', err);
     }
@@ -983,7 +1053,40 @@ async function startServer() {
   let cachedMasterRaw: string = '';
   let cachedMasterHash: string = '';
   let cachedMasterTabHashes: any = null;
+  let cachedMasterResponseJson: Buffer | null = null;
+  let cachedMasterResponseGzip: Buffer | null = null;
+  let hasPendingMasterDiskWrite: boolean = false;
   let lastInternalExcelWriteMs: number = 0;
+
+  // Cache de metadados/checksum por ficheiro para /api/meta/versao e /api/warehouses/checksums (<1ms)
+  const fileMetaCache = new Map<
+    string,
+    { mtimeMs: number; size: number; checksum: string; itemCount: number; lastModified: string }
+  >();
+
+  function getCachedFileMeta(filePath: string) {
+    if (!fs.existsSync(filePath)) return null;
+    const stat = fs.statSync(filePath);
+    const hit = fileMetaCache.get(filePath);
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+      return hit;
+    }
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    let itemCount = 0;
+    try {
+      const parsed = JSON.parse(raw);
+      itemCount = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
+    } catch {}
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      checksum: crypto.createHash('md5').update(raw).digest('hex'),
+      itemCount,
+      lastModified: stat.mtime.toISOString(),
+    };
+    fileMetaCache.set(filePath, entry);
+    return entry;
+  }
 
   // Clientes SSE para sincronização bidirecional em tempo real (0ms)
   const sseClients: Set<Response> = new Set();
@@ -1425,31 +1528,15 @@ async function startServer() {
     try {
       if (!fs.existsSync(MASTER_DB_FILE)) return;
       const stats = getSqliteStats();
-      const masterMtime = fs.statSync(MASTER_DB_FILE).mtimeMs;
-      const excelExists = fs.existsSync(MASTER_EXCEL_FILE);
-      const excelMtime = excelExists ? fs.statSync(MASTER_EXCEL_FILE).mtimeMs : 0;
       const needsSqliteInit = !stats || (Number(stats.stockCount || 0) === 0 && Number(stats.rdaCount || 0) === 0);
-      const needsExcelInit = !excelExists || masterMtime - excelMtime > 60_000;
 
-      if (needsSqliteInit || needsExcelInit) {
-        const raw = fs.readFileSync(MASTER_DB_FILE, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (needsSqliteInit) {
-          syncDatabaseToSqlite(parsed);
-          console.log('[SQLite Engine] Base de dados relacional SQLite inicializada:', getSqliteStats());
-        }
-        if (needsExcelInit) {
-          setTimeout(() => {
-            try {
-              generateMasterExcelFile(parsed, MASTER_EXCEL_FILE);
-            } catch (bgErr) {
-              console.warn('[Startup Excel Gen]:', bgErr);
-            }
-          }, 5000);
-        }
+      if (needsSqliteInit) {
+        const master = getCachedOrFreshMasterData()?.parsed || JSON.parse(fs.readFileSync(MASTER_DB_FILE, 'utf-8'));
+        syncDatabaseToSqlite(master);
+        console.log('[SQLite Engine] Base de dados relacional SQLite inicializada:', getSqliteStats());
       }
     } catch (e) {
-      console.warn('Inicialização do ficheiro Excel / SQLite:', e);
+      console.warn('Inicialização do SQLite:', e);
     }
   }, 15000);
 
@@ -1492,16 +1579,13 @@ async function startServer() {
         }
       }
 
-      if (fs.existsSync(fileToStat)) {
-        const stat = fs.statSync(fileToStat);
-        const versionTimestamp = Math.floor(stat.mtimeMs);
-        const rawContent = fs.readFileSync(fileToStat, 'utf-8');
-        const checksum = computeMd5(rawContent);
+      const meta = getCachedFileMeta(fileToStat);
+      if (meta) {
         res.json({
           success: true,
-          versionTimestamp,
-          checksum,
-          lastModified: stat.mtime.toISOString(),
+          versionTimestamp: Math.floor(meta.mtimeMs),
+          checksum: meta.checksum,
+          lastModified: meta.lastModified,
           warehouse: warehouse || 'ALL',
         });
       } else {
@@ -1520,9 +1604,6 @@ async function startServer() {
 
   /**
    * PT: Endpoint para verificação individual de 'checksum' ou 'hash' para cada base de dados (Pemba, Afungi, Maputo).
-   * EN: Endpoint for individual checksum/hash verification for each warehouse database (Pemba, Afungi, Maputo).
-   * IT: Endpoint per la verifica individuale di checksum/hash per ciascun database (Pemba, Afungi, Maputo).
-   * ES: Endpoint para verificación individual de checksum/hash de cada base de datos (Pemba, Afungi, Maputo).
    */
   app.get('/api/warehouses/checksums', (_req: Request, res: Response) => {
     try {
@@ -1531,20 +1612,13 @@ async function startServer() {
 
       list.forEach((key) => {
         const config = (WAREHOUSES as any)[key];
-        const dbFile = config.dbFile;
-        if (fs.existsSync(dbFile)) {
-          const stat = fs.statSync(dbFile);
-          const raw = fs.readFileSync(dbFile, 'utf-8');
-          let count = 0;
-          try {
-            const parsed = JSON.parse(raw);
-            count = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
-          } catch {}
+        const meta = getCachedFileMeta(config.dbFile);
+        if (meta) {
           checksums[key] = {
-            checksum: computeMd5(raw),
-            versionTimestamp: Math.floor(stat.mtimeMs),
-            lastModified: stat.mtime.toISOString(),
-            itemCount: count,
+            checksum: meta.checksum,
+            versionTimestamp: Math.floor(meta.mtimeMs),
+            lastModified: meta.lastModified,
+            itemCount: meta.itemCount,
           };
         } else {
           const whData = getWarehouseData(key);
@@ -1558,19 +1632,13 @@ async function startServer() {
         }
       });
 
-      if (fs.existsSync(MASTER_DB_FILE)) {
-        const stat = fs.statSync(MASTER_DB_FILE);
-        const raw = fs.readFileSync(MASTER_DB_FILE, 'utf-8');
-        let count = 0;
-        try {
-          const parsed = JSON.parse(raw);
-          count = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
-        } catch {}
+      const masterMeta = getCachedFileMeta(MASTER_DB_FILE);
+      if (masterMeta) {
         checksums['ALL'] = {
-          checksum: computeMd5(raw),
-          versionTimestamp: Math.floor(stat.mtimeMs),
-          lastModified: stat.mtime.toISOString(),
-          itemCount: count,
+          checksum: masterMeta.checksum,
+          versionTimestamp: Math.floor(masterMeta.mtimeMs),
+          lastModified: masterMeta.lastModified,
+          itemCount: masterMeta.itemCount,
         };
       }
 
@@ -1592,21 +1660,15 @@ async function startServer() {
         targetFile = path.join(DATA_DIR, `database_${whKey.toLowerCase()}.json`);
       }
 
-      if (fs.existsSync(targetFile)) {
-        const stat = fs.statSync(targetFile);
-        const raw = fs.readFileSync(targetFile, 'utf-8');
-        let count = 0;
-        try {
-          const parsed = JSON.parse(raw);
-          count = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
-        } catch {}
+      const meta = getCachedFileMeta(targetFile);
+      if (meta) {
         res.json({
           success: true,
           warehouse: whKey,
-          checksum: computeMd5(raw),
-          versionTimestamp: Math.floor(stat.mtimeMs),
-          lastModified: stat.mtime.toISOString(),
-          itemCount: count,
+          checksum: meta.checksum,
+          versionTimestamp: Math.floor(meta.mtimeMs),
+          lastModified: meta.lastModified,
+          itemCount: meta.itemCount,
         });
       } else {
         const whData = getWarehouseData(whKey);
@@ -1824,14 +1886,18 @@ async function startServer() {
   }
 
   function refreshServerMasterCacheAndBroadcast(db: any, rawJson: string, shouldBroadcast: boolean = true) {
-    const stat = fs.existsSync(MASTER_DB_FILE) ? fs.statSync(MASTER_DB_FILE) : null;
-    const { digest, status } = buildCanonicalMasterStatus(db, stat?.mtimeMs, stat?.mtime.toISOString());
+    const stat = !hasPendingMasterDiskWrite && fs.existsSync(MASTER_DB_FILE) ? fs.statSync(MASTER_DB_FILE) : null;
+    const nowIso = new Date().toISOString();
+    const { digest, status } = buildCanonicalMasterStatus(db, stat?.mtimeMs || Date.now(), stat?.mtime.toISOString() || nowIso);
     cachedMasterMtime = stat ? stat.mtimeMs : Date.now();
     cachedMasterRaw = rawJson;
     cachedMasterParsed = db;
     cachedMasterHash = digest.contentHash;
     cachedMasterTabHashes = digest.tabHashes;
     cachedMasterStatus = status;
+    cachedMasterResponseJson = null;
+    cachedMasterResponseGzip = null;
+    fileMetaCache.delete(MASTER_DB_FILE);
     if (shouldBroadcast) {
       broadcastMasterDatabaseUpdate(cachedMasterStatus);
     }
@@ -2007,6 +2073,20 @@ async function startServer() {
 
   // Helper para carregar ou recuperar da cache a base mestre
   function getCachedOrFreshMasterData() {
+    if (hasPendingMasterDiskWrite && cachedMasterStatus && cachedMasterParsed) {
+      return {
+        stat: {
+          mtimeMs: cachedMasterMtime,
+          mtime: new Date(cachedMasterMtime),
+          size: Buffer.byteLength(cachedMasterRaw || '', 'utf-8'),
+        },
+        raw: cachedMasterRaw,
+        parsed: cachedMasterParsed,
+        serverHash: cachedMasterHash,
+        serverTabHashes: cachedMasterTabHashes,
+        status: cachedMasterStatus,
+      };
+    }
     if (!fs.existsSync(MASTER_DB_FILE)) return null;
     const stat = fs.statSync(MASTER_DB_FILE);
     if (cachedMasterStatus && cachedMasterMtime === stat.mtimeMs && cachedMasterParsed) {
@@ -2039,6 +2119,8 @@ async function startServer() {
     cachedMasterHash = digest.contentHash;
     cachedMasterTabHashes = digest.tabHashes;
     cachedMasterStatus = status;
+    cachedMasterResponseJson = null;
+    cachedMasterResponseGzip = null;
 
     return {
       stat,
@@ -2347,29 +2429,49 @@ async function startServer() {
     }
   });
 
-  // 1.1 Obter Base de Dados Mestre Fixa (para carregar automaticamente em novos dispositivos / telemóvel)
-  app.get('/api/master-database', (_req: Request, res: Response) => {
+  // 1.1 Obter Base de Dados Mestre Fixa (com buffer pré-serializado e pré-comprimido em gzip na RAM: <2ms)
+  app.get('/api/master-database', (req: Request, res: Response) => {
     try {
       const masterData = getCachedOrFreshMasterData();
       if (masterData && masterData.parsed) {
-        const { parsed, status, serverHash, serverTabHashes } = masterData;
-        const itemCount = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
-        const hasRealData = itemCount > 0;
+        if (!cachedMasterResponseJson) {
+          const { parsed, status, serverHash, serverTabHashes } = masterData;
+          const itemCount = Array.isArray(parsed.stocks) ? parsed.stocks.length : 0;
+          const hasRealData = itemCount > 0;
+          const payload = {
+            success: true,
+            hasMaster: hasRealData,
+            data: hasRealData ? { ...parsed, contentHash: serverHash, tabHashes: serverTabHashes } : null,
+            version: status.version,
+            lastModified: status.lastModified,
+            lastSavedAt: status.lastSavedAt,
+            updatedBy: status.updatedBy,
+            itemCount,
+            contentHash: serverHash,
+            tabHashes: serverTabHashes,
+            totalValuationEUR: status.totalValuationEUR,
+            warehouses: status.warehouses,
+          };
+          cachedMasterResponseJson = Buffer.from(JSON.stringify(payload), 'utf-8');
+          cachedMasterResponseGzip = null;
+        }
 
-        res.json({
-          success: true,
-          hasMaster: hasRealData,
-          data: hasRealData ? { ...parsed, contentHash: serverHash, tabHashes: serverTabHashes } : null,
-          version: status.version,
-          lastModified: status.lastModified,
-          lastSavedAt: status.lastSavedAt,
-          updatedBy: status.updatedBy,
-          itemCount,
-          contentHash: serverHash,
-          tabHashes: serverTabHashes,
-          totalValuationEUR: status.totalValuationEUR,
-          warehouses: status.warehouses,
-        });
+        const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Vary', 'Accept-Encoding');
+
+        if (acceptsGzip) {
+          if (!cachedMasterResponseGzip) {
+            cachedMasterResponseGzip = zlib.gzipSync(cachedMasterResponseJson, { level: 4 });
+          }
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(cachedMasterResponseGzip.length));
+          res.status(200).end(cachedMasterResponseGzip);
+          return;
+        }
+
+        res.setHeader('Content-Length', String(cachedMasterResponseJson.length));
+        res.status(200).end(cachedMasterResponseJson);
         return;
       }
       res.json({
@@ -2467,24 +2569,17 @@ async function startServer() {
         fileVersion: Date.now(),
       };
 
-      // Gravação compacta rápida do JSON no disco (<15ms)
+      // Gravação imediata em RAM + escrita assíncrona coalescida em disco (evita congelar pedidos HTTP no Render)
       const rawJson = JSON.stringify(fixedDb);
-      fs.writeFileSync(MASTER_DB_FILE, rawJson, 'utf-8');
+      scheduleMasterDiskFlush(rawJson);
 
-      // Particionamento federado automático para as bases dedicadas dos 3 armazéns
+      // Particionamento federado em RAM + escrita assíncrona para os 3 armazéns
       partitionMasterToWarehouses(fixedDb);
 
-      // Sincronização atómica instantânea na Base de Dados Relacional SQLite
-      try {
-        syncDatabaseToSqlite(fixedDb);
-      } catch (err) {
-        console.warn('[SQLite Sync Error]:', err);
-      }
+      // Sincronização debounced na Base de Dados Relacional SQLite em segundo plano
+      scheduleBackgroundSqliteSync(fixedDb);
 
       refreshServerMasterCacheAndBroadcast(fixedDb, rawJson, true);
-
-      // Sincronização em segundo plano do ficheiro Excel físico (não bloqueia requisições HTTP)
-      scheduleBackgroundExcelSync(fixedDb);
 
       return { success: true, fixedDb };
     } catch (err: any) {
@@ -2493,40 +2588,101 @@ async function startServer() {
     }
   }
 
-  // Agendador / Debounce para gravação em segundo plano dos ficheiros Excel físicos (.xlsx)
-  let excelDebounceTimer: NodeJS.Timeout | null = null;
-  function scheduleBackgroundExcelSync(db: any) {
-    if (excelDebounceTimer) clearTimeout(excelDebounceTimer);
-    excelDebounceTimer = setTimeout(() => {
-      try {
-        generateMasterExcelFile(db, MASTER_EXCEL_FILE);
-        if (fs.existsSync(MASTER_EXCEL_FILE)) {
-          const statExcel = fs.statSync(MASTER_EXCEL_FILE);
-          lastKnownExcelMtime = statExcel.mtimeMs;
-          lastKnownExcelSize = statExcel.size;
-          lastInternalExcelWriteMs = statExcel.mtimeMs;
-        }
-
-        // Também atualiza os ficheiros Excel dedicados de Pemba, Afungi e Maputo
-        const pembaData = getWarehouseData('PEMBA');
-        generateMasterExcelFile(pembaData, WAREHOUSES.PEMBA.excelFile);
-        const afungiData = getWarehouseData('AFUNGI');
-        generateMasterExcelFile(afungiData, WAREHOUSES.AFUNGI.excelFile);
-        const maputoData = getWarehouseData('MAPUTO');
-        generateMasterExcelFile(maputoData, WAREHOUSES.MAPUTO.excelFile);
-      } catch (e) {
-        console.warn('[Background Excel Gen Error]:', e);
+  // Escrita assíncrona coalescida de MASTER_DB_FILE para não bloquear o event-loop
+  let masterDiskFlushTimer: NodeJS.Timeout | null = null;
+  let pendingMasterRawJson: string | null = null;
+  function scheduleMasterDiskFlush(rawJson: string) {
+    pendingMasterRawJson = rawJson;
+    hasPendingMasterDiskWrite = true;
+    if (masterDiskFlushTimer) clearTimeout(masterDiskFlushTimer);
+    masterDiskFlushTimer = setTimeout(() => {
+      const payload = pendingMasterRawJson;
+      pendingMasterRawJson = null;
+      masterDiskFlushTimer = null;
+      if (!payload) {
+        hasPendingMasterDiskWrite = false;
+        return;
       }
-    }, 4500);
+      fs.promises
+        .writeFile(MASTER_DB_FILE, payload, 'utf-8')
+        .then(() => {
+          try {
+            const stat = fs.statSync(MASTER_DB_FILE);
+            cachedMasterMtime = stat.mtimeMs;
+          } catch {}
+          fileMetaCache.delete(MASTER_DB_FILE);
+        })
+        .catch((err) => {
+          console.warn('[Async Master Disk Flush] Erro:', err);
+        })
+        .finally(() => {
+          if (!pendingMasterRawJson) {
+            hasPendingMasterDiskWrite = false;
+          }
+        });
+    }, 150);
   }
 
-  // Persiste gravação atómica em MASTER_DB_FILE + partições JSON + cache/SSE + Excel em segundo plano
+  // Sincronização SQLite em segundo plano (debounced) para não bloquear cada POST individual
+  let sqliteSyncTimer: NodeJS.Timeout | null = null;
+  let pendingSqliteDb: any = null;
+  function scheduleBackgroundSqliteSync(db: any) {
+    pendingSqliteDb = db;
+    if (sqliteSyncTimer) clearTimeout(sqliteSyncTimer);
+    sqliteSyncTimer = setTimeout(() => {
+      const target = pendingSqliteDb;
+      pendingSqliteDb = null;
+      sqliteSyncTimer = null;
+      if (!target) return;
+      try {
+        syncDatabaseToSqlite(target);
+      } catch (err) {
+        console.warn('[Background SQLite Sync Error]:', err);
+      }
+    }, 1800);
+  }
+
+  // Os ficheiros Excel (.xlsx) são gerados sob demanda nos endpoints de download para nunca congelar o CPU em segundo plano
+  function scheduleBackgroundExcelSync(_db: any) {
+    // Intencionalmente sob demanda em /api/download-master-excel e /api/warehouses/:warehouse/download-excel
+  }
+
+  // Garante gravação síncrona de qualquer escrita assíncrona pendente antes de encerrar o processo (Render SIGTERM/SIGINT)
+  function flushPendingDiskWritesSync() {
+    try {
+      if (masterDiskFlushTimer) {
+        clearTimeout(masterDiskFlushTimer);
+        masterDiskFlushTimer = null;
+      }
+      if (pendingMasterRawJson) {
+        const payload = pendingMasterRawJson;
+        pendingMasterRawJson = null;
+        fs.writeFileSync(MASTER_DB_FILE, payload, 'utf-8');
+        hasPendingMasterDiskWrite = false;
+      }
+      if (partitionFlushTimer) {
+        clearTimeout(partitionFlushTimer);
+        partitionFlushTimer = null;
+      }
+      if (pendingPartitionPayloads) {
+        const batch = pendingPartitionPayloads;
+        pendingPartitionPayloads = null;
+        try { fs.writeFileSync(WAREHOUSES.PEMBA.dbFile, JSON.stringify(batch.pemba), 'utf-8'); } catch {}
+        try { fs.writeFileSync(WAREHOUSES.AFUNGI.dbFile, JSON.stringify(batch.afungi), 'utf-8'); } catch {}
+        try { fs.writeFileSync(WAREHOUSES.MAPUTO.dbFile, JSON.stringify(batch.maputo), 'utf-8'); } catch {}
+      }
+    } catch (err) {
+      console.warn('[flushPendingDiskWritesSync] Erro ao descarregar escritas pendentes:', err);
+    }
+  }
+
+  // Persiste gravação em RAM + disco assíncrono + partições JSON + cache/SSE + SQLite debounced
   function commitMasterJsonMutation(db: any, broadcast: boolean = true) {
     const rawJson = JSON.stringify(db);
-    fs.writeFileSync(MASTER_DB_FILE, rawJson, 'utf-8');
+    scheduleMasterDiskFlush(rawJson);
     partitionMasterToWarehouses(db);
+    scheduleBackgroundSqliteSync(db);
     refreshServerMasterCacheAndBroadcast(db, rawJson, broadcast);
-    scheduleBackgroundExcelSync(db);
   }
 
   // Auto-reparação única em segundo plano após arranque (sem bloquear o boot/pre-warming)
@@ -3764,9 +3920,24 @@ async function startServer() {
       if (fs.existsSync(USERS_FILE)) {
         try { fs.unlinkSync(USERS_FILE); } catch {}
       }
+      if (masterDiskFlushTimer) {
+        clearTimeout(masterDiskFlushTimer);
+        masterDiskFlushTimer = null;
+      }
+      if (partitionFlushTimer) {
+        clearTimeout(partitionFlushTimer);
+        partitionFlushTimer = null;
+      }
+      pendingMasterRawJson = null;
+      pendingPartitionPayloads = null;
+      hasPendingMasterDiskWrite = false;
       cachedMasterParsed = null;
       cachedMasterRaw = '';
       cachedMasterStatus = null;
+      cachedMasterResponseJson = null;
+      cachedMasterResponseGzip = null;
+      warehouseDataCache.clear();
+      fileMetaCache.clear();
       res.json({ success: true, message: 'Memória, ficheiros e conexões do servidor limpos com sucesso.' });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -3776,14 +3947,14 @@ async function startServer() {
   // 1.2.2 Download do Ficheiro Principal Excel (.xlsx) atualizado em tempo real
   app.get('/api/download-master-excel', (_req: Request, res: Response) => {
     try {
-      if (!fs.existsSync(MASTER_DB_FILE)) {
+      const cachedMaster = getCachedOrFreshMasterData()?.parsed;
+      if (!cachedMaster && !fs.existsSync(MASTER_DB_FILE)) {
         res.status(404).send('Nenhum ficheiro principal encontrado.');
         return;
       }
 
-      // Re-gera para garantir que inclui 100% de todas as edições, saídas, entradas e RDAs atualizadas
-      const raw = fs.readFileSync(MASTER_DB_FILE, 'utf-8');
-      const db = JSON.parse(raw);
+      // Re-gera a partir do estado mais recente em memória para incluir 100% de todas as edições, saídas, entradas e RDAs
+      const db = cachedMaster || JSON.parse(fs.readFileSync(MASTER_DB_FILE, 'utf-8'));
       generateMasterExcelFile(db, MASTER_EXCEL_FILE);
 
       if (fs.existsSync(MASTER_EXCEL_FILE)) {
@@ -3922,8 +4093,13 @@ async function startServer() {
         fileVersion: Date.now(),
       };
 
-      // Gravar no ficheiro JSON dedicado do armazém de forma compacta e rápida
+      // Gravar no ficheiro JSON dedicado do armazém de forma compacta e atualizar cache em RAM
       fs.writeFileSync(config.dbFile, JSON.stringify(cleanWhDb), 'utf-8');
+      try {
+        const s = fs.statSync(config.dbFile);
+        warehouseDataCache.set(typedWhKey, { mtimeMs: s.mtimeMs, data: cleanWhDb });
+      } catch {}
+      fileMetaCache.delete(config.dbFile);
 
       // Sincronizar na base Master Consolidada (que agenda o Excel em segundo plano)
       const consolidated = syncAllWarehousesToMaster(whKey, cleanWhDb);
@@ -7221,9 +7397,10 @@ async function startServer() {
     res.status(200).json({ version: 'unknown', builtAt: DEV_BOOT_ISO });
   });
 
-  // 4. Integração do Vite Middleware
+  // 4. Integração do Vite Middleware (inicialização não bloqueante para abrir a porta 3000 em <1s)
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    let viteInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
+    const viteReadyPromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
@@ -7233,7 +7410,11 @@ async function startServer() {
         },
       },
       appType: 'spa',
+    }).then((instance) => {
+      viteInstance = instance;
+      return instance;
     });
+
     app.use((req: Request, res: Response, next) => {
       if (
         req.path === '/service-worker.js' ||
@@ -7247,12 +7428,24 @@ async function startServer() {
       }
       next();
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req: Request, res: Response, next) => {
+      try {
+        const vite = viteInstance || (await viteReadyPromise);
+        vite.middlewares(req, res, next);
+      } catch (e) {
+        next(e);
+      }
+    });
 
     // Servir index.html transformado pelo Vite para rotas SPA de navegação
     app.use('*', async (req: Request, res: Response, next) => {
       const url = req.originalUrl;
+      let vite: Awaited<ReturnType<typeof createViteServer>> | null = viteInstance;
       try {
+        if (!vite) {
+          vite = await viteReadyPromise;
+        }
         const indexPath = path.resolve(process.cwd(), 'index.html');
         if (fs.existsSync(indexPath)) {
           let template = fs.readFileSync(indexPath, 'utf-8');
@@ -7270,7 +7463,7 @@ async function startServer() {
           next();
         }
       } catch (e: any) {
-        vite.ssrFixStacktrace(e as Error);
+        if (vite) vite.ssrFixStacktrace(e as Error);
         next(e);
       }
     });
@@ -7413,6 +7606,7 @@ async function startServer() {
 
   const handleShutdown = () => {
     console.log('[Server] Gracefully shutting down...');
+    flushPendingDiskWritesSync();
     server.close(() => {
       process.exit(0);
     });

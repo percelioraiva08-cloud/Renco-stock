@@ -103,9 +103,9 @@ import {
 
 import { Trash2, RefreshCw, AlertTriangle } from 'lucide-react';
 
-// Atualização automática a partir do Google Sheets (reentrada a cada 2 min, ciclo periódico a cada 5 min)
-const SHEETS_STALE_MS = 2 * 60 * 1000;
-const SHEETS_PERIODIC_SYNC_MS = 5 * 60 * 1000;
+// Atualização automática a partir do Google Sheets (o servidor já sincroniza a cada 5 min e envia via SSE)
+const SHEETS_STALE_MS = 15 * 60 * 1000;
+const SHEETS_PERIODIC_SYNC_MS = 30 * 60 * 1000;
 const LAST_SHEETS_SYNC_KEY = 'renco_last_sync_timestamp';
 // Mudar este valor força uma limpeza única de todos os dados locais em todos os dispositivos
 const LOCAL_DATA_RESET_FLAG = 'renco_local_data_reset_2026_11_v4_wh_fix';
@@ -232,7 +232,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       checkMaintenanceStatus(true);
-    }, 30000);
+    }, 60000);
     return () => clearInterval(interval);
   }, [checkMaintenanceStatus]);
 
@@ -317,70 +317,27 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   const activeTabRef = useRef<ActiveTab>(activeTab);
   activeTabRef.current = activeTab;
 
-  // Navegação centralizada com indicador RENCO – Carregamento em todas as trocas de página
+  // Navegação centralizada instantânea (sem atraso artificial de 380ms em cada clique)
   const setActiveTab = useCallback((next: React.SetStateAction<ActiveTab>) => {
     const resolved = typeof next === 'function' ? next(activeTabRef.current) : next;
     if (resolved === activeTabRef.current) return;
-
-    if (!currentUserRef.current) {
-      setActiveTabState(resolved);
-      return;
-    }
-
-    routeNavStartedAtRef.current = performance.now();
-    setIsRouteTransitioning(true);
-    if (tabNavRafRef.current !== null) {
-      window.cancelAnimationFrame(tabNavRafRef.current);
-    }
-    tabNavRafRef.current = window.requestAnimationFrame(() => {
-      tabNavRafRef.current = null;
-      setActiveTabState(resolved);
-    });
+    setActiveTabState(resolved);
   }, []);
 
-  // Troca de contexto de armazém (Pemba / Afungi / Maputo / Global MZ) também apresenta o carregamento
+  // Troca de contexto de armazém (Pemba / Afungi / Maputo / Global MZ) imediata
   const setActiveWarehouseContext = useCallback(
     (next: React.SetStateAction<'PEMBA' | 'AFUNGI' | 'MAPUTO' | 'ALL'>) => {
       const resolved = typeof next === 'function' ? next(activeWarehouseContextRef.current) : next;
       if (resolved === activeWarehouseContextRef.current) return;
-
-      if (!currentUserRef.current) {
-        setActiveWarehouseContextState(resolved);
-        return;
-      }
-
-      routeNavStartedAtRef.current = performance.now();
-      setIsRouteTransitioning(true);
-      if (warehouseNavRafRef.current !== null) {
-        window.cancelAnimationFrame(warehouseNavRafRef.current);
-      }
-      warehouseNavRafRef.current = window.requestAnimationFrame(() => {
-        warehouseNavRafRef.current = null;
-        setActiveWarehouseContextState(resolved);
-      });
+      setActiveWarehouseContextState(resolved);
     },
     []
   );
 
-  // Encerra o ecrã de carregamento assim que a nova página termina de carregar e pintar
+  // Encerra o estado de transição assim que o chunk lazy termina de carregar
   useEffect(() => {
     if (!isRouteTransitioning || isSuspenseLoading) return;
-
-    const MIN_DISPLAY_MS = 380;
-    const elapsed = performance.now() - routeNavStartedAtRef.current;
-    const remaining = Math.max(0, MIN_DISPLAY_MS - elapsed);
-
-    let rafId: number | null = null;
-    const timerId = window.setTimeout(() => {
-      rafId = window.requestAnimationFrame(() => {
-        setIsRouteTransitioning(false);
-      });
-    }, remaining);
-
-    return () => {
-      window.clearTimeout(timerId);
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
+    setIsRouteTransitioning(false);
   }, [isRouteTransitioning, isSuspenseLoading, activeTab, activeWarehouseContext]);
 
   useEffect(() => {
@@ -400,8 +357,9 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     authService.syncAuditLogsWithServer();
 
     const syncInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       authService.syncUsersWithServer();
-    }, 20000);
+    }, 60000);
 
     const handleWindowFocus = () => {
       authService.syncUsersWithServer();
@@ -455,8 +413,9 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     authService.sendHeartbeat(activeTabRef.current);
 
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       authService.sendHeartbeat(activeTabRef.current);
-    }, 25005);
+    }, 45000);
 
     return () => clearInterval(timer);
   }, [isAuthenticated]);
@@ -1060,10 +1019,8 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   useEffect(() => {
     let isMounted = true;
     async function loadMasterDatabase() {
-      try {
-        // Garante as URLs do Google Sheets de cada armazém
-        await sheetsService.syncWarehouseWebAppUrlsFromServer();
-      } catch {}
+      // Inicia sincronização de URLs em paralelo sem bloquear o carregamento inicial
+      const urlsPromise = sheetsService.syncWarehouseWebAppUrlsFromServer().catch(() => {});
 
       // 1. Limpeza ÚNICA de todos os dados locais deste dispositivo (nunca apaga utilizadores nem URLs)
       try {
@@ -1081,47 +1038,92 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
         console.warn('[Arranque] Falha na limpeza local:', err);
       }
 
-      // 2. FONTE DE DADOS AUTOMÁTICA: Lê do servidor e Google Sheets no arranque
+      // 2. FONTE DE DADOS RÁPIDA: Hidrata primeiro do IndexedDB local e consulta apenas /status (~1KB)
       try {
-        // 2.1 Verifica se o servidor tem a versão mais recente e substitui se a cache local estiver desatualizada
-        const serverDb = await sheetsService.fetchMasterDatabaseFromServer();
-        const currentLocal = sheetsService.getDatabase();
-        const localCount = currentLocal?.stocks?.length || 0;
-
-        if (serverDb && Array.isArray(serverDb.stocks) && serverDb.stocks.length > 0) {
-          const parseTs = (val: any) => {
-            if (!val) return 0;
-            if (typeof val === 'number' && Number.isFinite(val)) return val;
-            const p = Date.parse(String(val));
-            return isNaN(p) ? 0 : p;
-          };
-          const sTime = parseTs(serverDb.lastSavedAt || serverDb.lastSyncTime || serverDb.fileVersion);
-          const lTime = parseTs(currentLocal?.lastSavedAt || currentLocal?.lastSyncTime || currentLocal?.fixedAt);
-          const hashChanged = Boolean(serverDb.contentHash && currentLocal?.contentHash && serverDb.contentHash !== currentLocal.contentHash);
-
-          // Aplica o ficheiro do servidor no arranque se o cliente não tiver dados, se o hash divergir ou se o servidor for mais recente
-          if (localCount === 0 || !currentLocal || hashChanged || (sTime > 0 && lTime > 0 && sTime > lTime + 1500)) {
+        let currentLocal = sheetsService.getDatabase();
+        if (!currentLocal || !Array.isArray(currentLocal.stocks) || currentLocal.stocks.length === 0) {
+          const idbDb = await sheetsService.loadFromIndexedDB().catch(() => null);
+          if (idbDb && Array.isArray(idbDb.stocks) && idbDb.stocks.length > 0) {
+            currentLocal = idbDb;
             if (isMounted) {
-              if (serverDb.contentHash) {
-                try {
-                  localStorage.setItem('renco_applied_master_sig_v1', String(serverDb.contentHash));
-                } catch {}
-              }
-              applyDatabase(serverDb, 'Servidor Master (arranque)', true);
-              sheetsService.saveDatabase(serverDb, false);
+              applyDatabase(idbDb, 'IndexedDB (arranque instantâneo)', false);
             }
           }
         }
 
-        // 2.2 Verifica frescura dos dados face ao Google Sheets (TTL de 2 minutos)
-        const updatedLocal = sheetsService.getDatabase()?.stocks?.length || 0;
+        const localCount = currentLocal?.stocks?.length || 0;
+        const appliedSig = (() => {
+          try {
+            return localStorage.getItem('renco_applied_master_sig_v1') || '';
+          } catch {
+            return '';
+          }
+        })();
+
+        // Verifica status ultraleve (~1KB) e equipamentos em paralelo antes de decidir se descarrega a base completa
+        const [serverStatus, eqMaster] = await Promise.all([
+          sheetsService.fetchMasterDatabaseStatus().catch(() => null),
+          sheetsService.syncEquipamentosMasterFromServer().catch(() => ({ hasMaster: false, equipamentos: [], meta: undefined })),
+        ]);
+
+        const serverSig = serverStatus
+          ? String(serverStatus.contentHash || serverStatus.version || serverStatus.lastModified || '')
+          : '';
+        const localMatchesServer =
+          localCount > 0 &&
+          Boolean(serverSig) &&
+          (serverSig === appliedSig ||
+            (serverStatus?.contentHash && currentLocal?.contentHash === serverStatus.contentHash) ||
+            (serverStatus?.version && currentLocal?.fileVersion && String(serverStatus.version) === String(currentLocal.fileVersion)));
+
+        let serverDb: SheetsDatabase | null = null;
+        if (!localMatchesServer) {
+          serverDb = await sheetsService.fetchMasterDatabaseFromServer();
+          if (serverDb && Array.isArray(serverDb.stocks) && serverDb.stocks.length > 0) {
+            const parseTs = (val: any) => {
+              if (!val) return 0;
+              if (typeof val === 'number' && Number.isFinite(val)) return val;
+              const p = Date.parse(String(val));
+              return isNaN(p) ? 0 : p;
+            };
+            const sTime = parseTs(serverDb.lastSavedAt || serverDb.lastSyncTime || serverDb.fileVersion);
+            const lTime = parseTs(currentLocal?.lastSavedAt || currentLocal?.lastSyncTime || currentLocal?.fixedAt);
+            const hashChanged = Boolean(serverDb.contentHash && currentLocal?.contentHash && serverDb.contentHash !== currentLocal.contentHash);
+
+            if (localCount === 0 || !currentLocal || hashChanged || !lTime || (sTime > 0 && sTime > lTime + 1500)) {
+              if (isMounted) {
+                const sigToStore = serverDb.contentHash || serverSig;
+                if (sigToStore) {
+                  try {
+                    localStorage.setItem('renco_applied_master_sig_v1', String(sigToStore));
+                  } catch {}
+                }
+                applyDatabase(serverDb, 'Servidor Master (arranque)', true);
+                sheetsService.saveDatabase(serverDb, false);
+              }
+            }
+          }
+        }
+
+        if (isMounted && eqMaster && eqMaster.hasMaster) {
+          setDatabase((prev) => ({
+            ...prev,
+            equipamentos: eqMaster.equipamentos,
+            equipamentosMeta: eqMaster.meta,
+          }));
+        }
+
+        // 2.2 Só aciona leitura do Google Sheets no cliente se não houver dados locais ou se a base tiver > 15 min
+        // (o servidor já executa sincronização automática com o Google Sheets a cada 5 min e notifica via SSE)
+        const updatedLocal = sheetsService.getDatabase()?.stocks?.length || localCount;
         const lastSync = Number(localStorage.getItem(LAST_SHEETS_SYNC_KEY) || 0);
-        const serverSavedMs = serverDb?.lastSavedAt ? Date.parse(String(serverDb.lastSavedAt)) : 0;
+        const serverSavedIso = serverDb?.lastSavedAt || serverStatus?.lastSavedAt || serverStatus?.lastModified;
+        const serverSavedMs = serverSavedIso ? Date.parse(String(serverSavedIso)) : 0;
         const newestSyncMs = Math.max(lastSync || 0, Number.isFinite(serverSavedMs) ? serverSavedMs : 0);
         const isStale = !newestSyncMs || Date.now() - newestSyncMs >= SHEETS_STALE_MS;
 
         if (updatedLocal === 0) {
-          // Sem dados locais: aguarda leitura direta do Google Sheets antes de abrir
+          await urlsPromise;
           const gs = await sheetsService.syncFromGoogleSheets();
           if (isMounted && gs.success && gs.data && Array.isArray(gs.data.stocks) && gs.data.stocks.length > 0) {
             if (gs.data.contentHash) {
@@ -1137,32 +1139,23 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
             console.warn('[Arranque] Google Sheets não devolveu dados.', gs?.error);
           }
         } else if (isStale) {
-          // Já temos dados visíveis no ecrã: sincroniza em segundo plano imediatamente com o Google Sheets
-          // para que as alterações recentes nas folhas reflitam sem bloquear o arranque
-          sheetsService.syncFromGoogleSheets().then((gs) => {
-            if (isMounted && gs.success && gs.data && Array.isArray(gs.data.stocks) && gs.data.stocks.length > 0) {
-              if (gs.data.contentHash) {
+          void urlsPromise.then(() =>
+            sheetsService.syncFromGoogleSheets().then((gs) => {
+              if (isMounted && gs.success && gs.data && Array.isArray(gs.data.stocks) && gs.data.stocks.length > 0) {
+                if (gs.data.contentHash) {
+                  try {
+                    localStorage.setItem('renco_applied_master_sig_v1', String(gs.data.contentHash));
+                  } catch {}
+                }
+                applyDatabase(gs.data, 'Google Sheets (atualização automática)', true);
                 try {
-                  localStorage.setItem('renco_applied_master_sig_v1', String(gs.data.contentHash));
+                  localStorage.setItem(LAST_SHEETS_SYNC_KEY, Date.now().toString());
                 } catch {}
               }
-              applyDatabase(gs.data, 'Google Sheets (atualização automática)', true);
-              try {
-                localStorage.setItem(LAST_SHEETS_SYNC_KEY, Date.now().toString());
-              } catch {}
-            }
-          }).catch((e) => {
+            })
+          ).catch((e) => {
             console.warn('[Arranque] Falha na atualização em segundo plano do Google Sheets:', e);
           });
-        }
-        // 2.3 Sincroniza Master File de Equipamentos por hash (servidor <-> IndexedDB)
-        const eqMaster = await sheetsService.syncEquipamentosMasterFromServer();
-        if (isMounted && eqMaster.hasMaster) {
-          setDatabase((prev) => ({
-            ...prev,
-            equipamentos: eqMaster.equipamentos,
-            equipamentosMeta: eqMaster.meta,
-          }));
         }
       } catch (err) {
         console.warn('[Arranque] Falha ao ler o Google Sheets ou Servidor:', err);
@@ -1649,11 +1642,12 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
       } catch {}
     }, 2 * 60 * 1000);
 
-    // 3. Atualização automática imediata ao SAIR e VOLTAR A ENTRAR (ao focar a aba, reabrir a app ou voltar ao ecrã)
+    // 3. Na reentrada na aba, faz verificação ultraleve (/status) em vez de disparar sync pesado do Google Sheets
     const handleReentry = (eventName: string) => {
       const now = Date.now();
-      if (now - lastReentryTimeRef.current < MIN_REENTRY_SYNC_INTERVAL_MS) return;
+      if (now - lastReentryTimeRef.current < 30000) return;
       lastReentryTimeRef.current = now;
+      fileUpdateRef.current.checkForUpdates(true).catch(() => {});
       performAutoSync(`Reentrada detetada: ${eventName}`);
     };
 
