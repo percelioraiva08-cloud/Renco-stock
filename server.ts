@@ -3311,7 +3311,7 @@ async function startServer() {
   // 1.2.4b Registo de Transferência de Stock entre Armazéns (Pemba <-> Afungi)
   app.post('/api/transfers', async (req: Request, res: Response) => {
     try {
-      const { transfer, saida, entrada, updatedBy = 'Storekeeper / Utilizador' } = req.body;
+      const { transfer, saida, entrada, saidas, entradas, updatedBy = 'Storekeeper / Utilizador' } = req.body;
       await runWithMasterDbLock(() => {
       const master = getCachedOrFreshMasterData();
       if (!master || !master.parsed) {
@@ -3319,7 +3319,9 @@ async function startServer() {
         return;
       }
       const db = master.parsed;
-      const transferAuthor = resolveAuthorForRecordServer(req, saida || entrada || transfer, updatedBy);
+      const saidaList: any[] = Array.isArray(saidas) && saidas.length > 0 ? saidas : saida ? [saida] : [];
+      const entradaList: any[] = Array.isArray(entradas) && entradas.length > 0 ? entradas : entrada ? [entrada] : [];
+      const transferAuthor = resolveAuthorForRecordServer(req, saidaList[0] || entradaList[0] || transfer, updatedBy);
       if (transfer) {
         db.transferencias = [{
           ...transfer,
@@ -3328,26 +3330,32 @@ async function startServer() {
           'REGISTADO EM': transfer['REGISTADO EM'] || transferAuthor.timestamp,
         }, ...(Array.isArray(db.transferencias) ? db.transferencias : [])];
       }
-      if (saida) {
-        db.saidas = [...(Array.isArray(db.saidas) ? db.saidas : []), {
-          ...saida,
-          'REGISTADO POR': saida['REGISTADO POR'] || transferAuthor.name,
-          'REGISTADO POR USER': saida['REGISTADO POR USER'] || transferAuthor.username,
-          'REGISTADO EM': saida['REGISTADO EM'] || transferAuthor.timestamp,
-        }];
+      if (saidaList.length > 0) {
+        db.saidas = [
+          ...(Array.isArray(db.saidas) ? db.saidas : []),
+          ...saidaList.map((s) => ({
+            ...s,
+            'REGISTADO POR': s['REGISTADO POR'] || transferAuthor.name,
+            'REGISTADO POR USER': s['REGISTADO POR USER'] || transferAuthor.username,
+            'REGISTADO EM': s['REGISTADO EM'] || transferAuthor.timestamp,
+          })),
+        ];
       }
-      if (entrada) {
-        db.entradas = [...(Array.isArray(db.entradas) ? db.entradas : []), {
-          ...entrada,
-          'REGISTADO POR': entrada['REGISTADO POR'] || transferAuthor.name,
-          'REGISTADO POR USER': entrada['REGISTADO POR USER'] || transferAuthor.username,
-          'REGISTADO EM': entrada['REGISTADO EM'] || transferAuthor.timestamp,
-        }];
+      if (entradaList.length > 0) {
+        db.entradas = [
+          ...(Array.isArray(db.entradas) ? db.entradas : []),
+          ...entradaList.map((e) => ({
+            ...e,
+            'REGISTADO POR': e['REGISTADO POR'] || transferAuthor.name,
+            'REGISTADO POR USER': e['REGISTADO POR USER'] || transferAuthor.username,
+            'REGISTADO EM': e['REGISTADO EM'] || transferAuthor.timestamp,
+          })),
+        ];
       }
 
       db.lastSavedAt = new Date().toISOString();
       db.updatedBy = updatedBy;
-      db.changeSummary = `Transferência de stock registada: ${transfer?.quantity || 1} ${transfer?.partNumber || ''} (${transfer?.originWarehouse} -> ${transfer?.destinationWarehouse})`;
+      db.changeSummary = `Transferência de stock registada: ${transfer?.id || ''} (${transfer?.quantity || 1} un. · ${transfer?.originWarehouse} -> ${transfer?.destinationWarehouse})`;
       db.fileVersion = Date.now();
 
       commitMasterJsonMutation(db, true);

@@ -3553,12 +3553,13 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
           onTransferSuccess={() => {
             const fresh = sheetsService.getDatabase();
             setDatabase({
-        ...fresh,
-        stocks: [...(fresh.stocks || [])],
-        entradas: [...(fresh.entradas || [])],
-        saidas: [...(fresh.saidas || [])],
-        rda: [...(fresh.rda || [])],
-      });
+              ...fresh,
+              stocks: [...(fresh.stocks || [])],
+              entradas: [...(fresh.entradas || [])],
+              saidas: [...(fresh.saidas || [])],
+              rda: [...(fresh.rda || [])],
+              transferencias: [...(fresh.transferencias || [])],
+            });
             setMetrics(sheetsService.calculateMetrics(fresh));
           }}
         />

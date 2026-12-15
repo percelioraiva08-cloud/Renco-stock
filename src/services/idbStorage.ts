@@ -254,6 +254,7 @@ export async function loadFromIndexedDB(warehouseContext?: string): Promise<Shee
           equipamentos: Array.isArray(rawDb.equipamentos) ? rawDb.equipamentos : [],
           requisitantes: Array.isArray(rawDb.requisitantes) ? rawDb.requisitantes : [],
           usuarios: Array.isArray(rawDb.usuarios) ? rawDb.usuarios : [],
+          transferencias: Array.isArray(rawDb.transferencias) ? rawDb.transferencias : [],
           lastSyncTime: rawDb.lastSyncTime || null,
           spreadsheetName: rawDb.spreadsheetName || '',
           isFixedDatabase: Boolean(rawDb.isFixedDatabase),

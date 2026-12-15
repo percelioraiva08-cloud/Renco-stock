@@ -458,8 +458,21 @@ export interface DiffSyncStats {
   syncedAt: string;
 }
 
+export interface StockTransferItemLine {
+  partNumber: string;
+  description: string;
+  quantity: number;
+  unitM: string;
+  unitCostEur: number;
+  totalEur: number;
+  originRda?: string;
+  originPo?: string;
+  originRef?: string;
+}
+
 export interface StockTransferRecord {
   id: string;
+  sequenceNumber?: number;
   _rowNumber?: number;
   date: string;
   partNumber: string;
@@ -468,11 +481,22 @@ export interface StockTransferRecord {
   unitM: string;
   originWarehouse: 'PEMBA' | 'AFUNGI' | 'MAPUTO';
   destinationWarehouse: 'PEMBA' | 'AFUNGI' | 'MAPUTO';
+  originLabel?: string;
   requestedBy: string;
+  receivedBy?: string;
+  reasonOrGuide?: string;
+  unitCostEur?: number;
+  totalValueEur?: number;
+  originRda?: string;
+  originPo?: string;
+  items?: StockTransferItemLine[];
   status: 'CONCLUIDO' | 'PENDENTE' | 'CANCELADO';
   notes?: string;
   saidaId?: string;
   entradaId?: string;
+  saidaIds?: string[];
+  entradaIds?: string[];
+  generatedAt?: string;
 }
 
 // Estado consolidado das folhas

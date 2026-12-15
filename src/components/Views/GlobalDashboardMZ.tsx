@@ -21,6 +21,7 @@ import {
   Truck,
   ShieldCheck,
   Filter,
+  FileText,
 } from 'lucide-react';
 import {
   BarChart,
@@ -37,7 +38,8 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import { SheetsDatabase, UserRole, WarehouseContext } from '../../types';
+import { SheetsDatabase, StockTransferRecord, UserRole, WarehouseContext } from '../../types';
+import { TransferVoucherModal } from '../TransferVoucherModal';
 import { useExchangeRate, getItemEurValuation } from '../../utils/currencyService';
 import { getTotalEur, sumTotalEur } from '../../utils/stockValues';
 import {
@@ -130,6 +132,10 @@ export const GlobalDashboardMZ: React.FC<GlobalDashboardMZProps> = React.memo(({
   const rda = Array.isArray(database?.rda) ? database.rda : [];
   const equipamentos = Array.isArray(database?.equipamentos) ? database.equipamentos : [];
   const transferencias = Array.isArray(database?.transferencias) ? database.transferencias : [];
+  const [selectedTransferVoucher, setSelectedTransferVoucher] = useState<{
+    transfer: StockTransferRecord;
+    seq: number;
+  } | null>(null);
 
   // =========================================================================
   // PROCESSAMENTO DE ALTO DESEMPENHO (SINGLE-PASS DATA AGGREGATION)
@@ -2205,16 +2211,17 @@ export const GlobalDashboardMZ: React.FC<GlobalDashboardMZProps> = React.memo(({
                     {t('shell.startStockTransfer')}</button>
                 </div>
               ) : (
-                transferencias.slice(0, 3).map((tr) => {
+                transferencias.slice(0, 3).map((tr, idx) => {
                   const origTheme = getWarehouseTheme(tr.originWarehouse);
                   const destTheme = getWarehouseTheme(tr.destinationWarehouse);
+                  const seqNum = tr.sequenceNumber || transferencias.length - idx;
 
                   return (
                     <div
                       key={tr.id}
-                      className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px]"
+                      className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px]"
                     >
-                      <div>
+                      <div className="min-w-0">
                         <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                           <span className={`px-1.5 py-0.2 rounded font-black text-[9px] border ${origTheme.badgeClass}`}>
                             {tr.originWarehouse}
@@ -2224,19 +2231,30 @@ export const GlobalDashboardMZ: React.FC<GlobalDashboardMZProps> = React.memo(({
                             {tr.destinationWarehouse}
                           </span>
                         </div>
-                        <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                        <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
                           {tr.quantity} {tr.unitM || 'UN'} · {tr.partNumber || tr.description}
                         </div>
                       </div>
-                      <span
-                        className={`text-[9px] font-black px-2 py-0.5 rounded-full ${
-                          tr.status === 'CONCLUIDO'
-                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                            : 'bg-amber-100 text-amber-800 border border-amber-200'
-                        }`}
-                      >
-                        {tr.status}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTransferVoucher({ transfer: tr, seq: seqNum })}
+                          className="px-2 py-1 rounded-lg bg-orange-50 dark:bg-orange-950/60 hover:bg-orange-100 dark:hover:bg-orange-900/60 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 text-[10px] font-black flex items-center gap-1 transition cursor-pointer"
+                          title={t('transferVoucher.viewVoucherBtn')}
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{t('transferVoucher.voucherShortBtn')}</span>
+                        </button>
+                        <span
+                          className={`text-[9px] font-black px-2 py-0.5 rounded-full ${
+                            tr.status === 'CONCLUIDO'
+                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                              : 'bg-amber-100 text-amber-800 border border-amber-200'
+                          }`}
+                        >
+                          {tr.status}
+                        </span>
+                      </div>
                     </div>
                   );
                 })
@@ -2385,6 +2403,13 @@ export const GlobalDashboardMZ: React.FC<GlobalDashboardMZProps> = React.memo(({
       </div>
         </motion.div>
       </AnimatePresence>
+
+      <TransferVoucherModal
+        isOpen={Boolean(selectedTransferVoucher)}
+        onClose={() => setSelectedTransferVoucher(null)}
+        transfer={selectedTransferVoucher?.transfer || null}
+        fallbackSequence={selectedTransferVoucher?.seq}
+      />
     </div>
   );
 });

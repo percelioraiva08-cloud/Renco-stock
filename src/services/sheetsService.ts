@@ -1,4 +1,4 @@
-import { SheetsDatabase, DashboardMetrics, EntradaRecord, SaidaRecord, RDARecord, StockItem, UsuarioRecord, EquipamentoRecord, EquipamentosMasterMeta, EquipamentosMasterBackupEntry, RequisitanteRecord, MasterFileStatus, DiffSyncStats, StockTransferRecord } from '../types';
+import { SheetsDatabase, DashboardMetrics, EntradaRecord, SaidaRecord, RDARecord, StockItem, UsuarioRecord, EquipamentoRecord, EquipamentosMasterMeta, EquipamentosMasterBackupEntry, RequisitanteRecord, MasterFileStatus, DiffSyncStats, StockTransferRecord, StockTransferItemLine } from '../types';
 import { enqueueOperation, processSyncQueue, getSyncQueue, triggerBatchSync } from './syncQueueService';
 import { addDiagnosticLog } from './userDiagnosticLogger';
 import { addSyncErrorLog } from './syncErrorLogger';
@@ -10,7 +10,7 @@ import { calculateDaysDifference } from '../utils/rdaUtils';
 import { findProject } from '../utils/projectUtils';
 import { formatToDDMMYYYY, formatDateOnly, getTodayDateDDMMYYYY, parseDateComponents } from '../utils/dateUtils';
 import { saveToIndexedDB, loadFromIndexedDB, getIndexedDBStats, clearIndexedDB, conditionalSyncMasterDatabase, conditionalSyncWarehouseDatabase, getMetaTimestamp, getMetaChecksum, fetchServerVersionMeta, fetchServerWarehouseChecksums, saveEquipamentosMasterToIDB, loadEquipamentosMasterFromIDB, getEquipamentosMasterMetaFromIDB } from './idbStorage';
-import { getTotalEur, parseEuNumber, sumTotalEur } from '../utils/stockValues';
+import { getTotalEur, getUnitEur, parseEuNumber, sumTotalEur } from '../utils/stockValues';
 import { computeCanonicalDatabaseDigest } from '../utils/integrityHash';
 import { syncSaidasWithMasterEquipamentos, findMasterEquipmentForSaida, resolveCommesseForMasterLocation } from '../utils/equipmentImport';
 import { getCurrentAuthorSnapshot, getMaputoNowIso } from '../utils/authorUtils';
@@ -1379,6 +1379,7 @@ export function getCachedDatabase(warehouseId?: 'PEMBA' | 'AFUNGI' | 'MAPUTO' | 
                   })
                 : extractRequisitantesFromDatabase(parsed),
             usuarios: Array.isArray(parsed.usuarios) ? parsed.usuarios : [],
+            transferencias: Array.isArray(parsed.transferencias) ? parsed.transferencias : [],
             lastSyncTime: parsed.lastSyncTime || null,
             lastSavedAt: parsed.lastSavedAt || undefined,
             contentHash: parsed.contentHash || undefined,
@@ -4662,33 +4663,215 @@ export async function submitSaida(
   };
 }
 
+function formatTransferVoucherId(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const y = now.getFullYear();
+  const m = pad(now.getMonth() + 1);
+  const d = pad(now.getDate());
+  const hh = pad(now.getHours());
+  const mm = pad(now.getMinutes());
+  const ss = pad(now.getSeconds());
+  return `TR-${y}${m}${d}-${hh}${mm}${ss}`;
+}
+
 /**
- * Processa a Transferência de Stock entre Armazéns (Pemba <-> Afungi) de forma estritamente atómica.
+ * Pesquisa automática de custo unitário (€) e referência de origem (RDA · PO) para um artigo em stock.
+ */
+export function lookupTransferItemMetadata(
+  db: SheetsDatabase,
+  partNumber: string,
+  description: string,
+  originWarehouse: 'PEMBA' | 'AFUNGI' | 'MAPUTO'
+): { unitCostEur: number; originRda: string; originPo: string; originRef: string; unitM: string } {
+  const cleanPn = String(partNumber || '').trim().toUpperCase();
+  const cleanDesc = String(description || '').trim().toUpperCase();
+  const stocks = Array.isArray(db?.stocks) ? db.stocks : [];
+  const entradas = Array.isArray(db?.entradas) ? db.entradas : [];
+  const rdas = Array.isArray(db?.rda) ? db.rda : [];
+
+  const matchesItem = (row: any) => {
+    const pn = String(
+      row['N.S / PART NUMBER'] || row['N.S PART NUMBER'] || row['PART NUMBER'] || row['P/N'] || ''
+    ).trim().toUpperCase();
+    const desc = String(
+      row['DESCRIPTION / SHORT TEXT'] || row['DESCRIPTION'] || row['DESCRICAO'] || ''
+    ).trim().toUpperCase();
+    return (cleanPn && pn === cleanPn) || (!cleanPn && cleanDesc && desc === cleanDesc);
+  };
+
+  let unitCostEur = 0;
+  let unitM = 'UN';
+  let originRda = '';
+  let originPo = '';
+
+  const matchingStockOrigin = stocks.find(
+    (s) => determineRecordWarehouse(s, 'PEMBA') === originWarehouse && matchesItem(s)
+  );
+  const matchingStockAny = matchingStockOrigin || stocks.find(matchesItem);
+
+  if (matchingStockAny) {
+    const u = String(matchingStockAny['UN. M'] || (matchingStockAny as any)['UN'] || '').trim();
+    if (u) unitM = u;
+    const directUnit = getUnitEur(matchingStockAny);
+    if (directUnit > 0) {
+      unitCostEur = directUnit;
+    } else {
+      const totalE = getTotalEur(matchingStockAny);
+      const qty = parseEuNumber(matchingStockAny.STOCK ?? (matchingStockAny as any).QUANTIDADE);
+      if (totalE > 0 && qty > 0) {
+        unitCostEur = Number((totalE / qty).toFixed(2));
+      }
+    }
+  }
+
+  // Procura na última entrada correspondente para obter custo unitário (fallback) e RDA/PO
+  for (let i = entradas.length - 1; i >= 0; i--) {
+    const ent = entradas[i] as any;
+    if (!matchesItem(ent)) continue;
+    const entWh = determineRecordWarehouse(ent, 'PEMBA');
+    if (!originRda) {
+      const rdaCandidate = String(ent['Nº RDA'] || ent['RDA Nº'] || ent['RDA'] || '').trim();
+      if (rdaCandidate && rdaCandidate !== '-' && rdaCandidate.toUpperCase() !== 'N/A') {
+        originRda = rdaCandidate;
+      }
+    }
+    if (!originPo) {
+      const poCandidate = String(ent['PO Nº'] || ent['Nº PO'] || ent['PO'] || ent['Nº GUIA / FATURA'] || '').trim();
+      if (poCandidate && poCandidate !== '-' && poCandidate.toUpperCase() !== 'N/A' && !poCandidate.startsWith('GUIA-TRF-')) {
+        originPo = poCandidate;
+      }
+    }
+    if (unitCostEur <= 0) {
+      const entUnit = getUnitEur(ent);
+      if (entUnit > 0) {
+        unitCostEur = entUnit;
+      } else {
+        const entTot = getTotalEur(ent);
+        const entQty = parseEuNumber(ent.QTD ?? ent.QUANTIDADE);
+        if (entTot > 0 && entQty > 0) {
+          unitCostEur = Number((entTot / entQty).toFixed(2));
+        }
+      }
+    }
+    if (entWh === originWarehouse && originRda && originPo && unitCostEur > 0) break;
+  }
+
+  // Procura na lista de RDAs para completar RDA e PO
+  for (let i = rdas.length - 1; i >= 0; i--) {
+    const r = rdas[i] as any;
+    if (!matchesItem(r)) continue;
+    const rWh = determineRecordWarehouse(r, 'PEMBA');
+    const rdaCandidate = String(r['Nº RDA'] || r['RDA Nº'] || r['RDA'] || '').trim();
+    const poCandidate = String(r['PO Nº'] || r['Nº PO'] || r['PO'] || '').trim();
+    if (!originRda && rdaCandidate && rdaCandidate !== '-') originRda = rdaCandidate;
+    if (!originPo && poCandidate && poCandidate !== '-') originPo = poCandidate;
+    if (unitCostEur <= 0) {
+      const rUnit = getUnitEur(r);
+      if (rUnit > 0) unitCostEur = rUnit;
+    }
+    if (rWh === originWarehouse && originRda && originPo && unitCostEur > 0) break;
+  }
+
+  const originRef = [originRda, originPo].filter(Boolean).join(' · ');
+  return { unitCostEur, originRda, originPo, originRef, unitM };
+}
+
+/**
+ * Processa a Transferência de Stock entre Armazéns (Pemba <-> Afungi <-> Maputo) de forma estritamente atómica,
+ * suportando 1 ou múltiplos artigos e gerando todos os metadados oficiais para o Comprovativo de Transferência.
  */
 export async function submitStockTransfer(params: {
-  partNumber: string;
-  description: string;
-  quantity: number;
+  partNumber?: string;
+  description?: string;
+  quantity?: number;
   unitM?: string;
+  unitCostEur?: number;
+  originRda?: string;
+  originPo?: string;
+  originRef?: string;
+  items?: StockTransferItemLine[];
   originWarehouse: 'PEMBA' | 'AFUNGI' | 'MAPUTO';
   destinationWarehouse: 'PEMBA' | 'AFUNGI' | 'MAPUTO';
+  originLabel?: string;
   requestedBy: string;
+  receivedBy?: string;
+  reasonOrGuide?: string;
   notes?: string;
 }): Promise<{ success: boolean; transfer?: StockTransferRecord; error?: string }> {
   return runAtomicDatabaseTransaction(async (current) => {
     try {
-      const { partNumber, description, quantity, originWarehouse, destinationWarehouse, requestedBy, notes } = params;
-      if (!partNumber && !description) {
-        return { success: false, error: 'Forneça o Part Number ou Descrição do artigo.' };
-      }
-      if (quantity <= 0) {
-        return { success: false, error: 'A quantidade deve ser maior que zero.' };
-      }
+      const {
+        originWarehouse,
+        destinationWarehouse,
+        originLabel,
+        requestedBy,
+        receivedBy,
+        reasonOrGuide,
+        notes,
+      } = params;
+
       if (originWarehouse === destinationWarehouse) {
         return { success: false, error: 'O armazém de origem deve ser diferente do armazém de destino.' };
       }
 
+      const rawItems: StockTransferItemLine[] =
+        Array.isArray(params.items) && params.items.length > 0
+          ? params.items
+          : [
+              {
+                partNumber: String(params.partNumber || '').trim(),
+                description: String(params.description || '').trim(),
+                quantity: Number(params.quantity || 0),
+                unitM: String(params.unitM || 'UN').trim() || 'UN',
+                unitCostEur: Number(params.unitCostEur || 0),
+                totalEur: 0,
+                originRda: params.originRda,
+                originPo: params.originPo,
+                originRef: params.originRef,
+              },
+            ];
+
+      const normalizedItems: StockTransferItemLine[] = rawItems
+        .filter((it) => (it.partNumber || it.description) && Number(it.quantity) > 0)
+        .map((it) => {
+          const meta = lookupTransferItemMetadata(current, it.partNumber, it.description, originWarehouse);
+          const qty = Math.max(0.01, Number(it.quantity) || 1);
+          const unitCostEur =
+            typeof it.unitCostEur === 'number' && Number.isFinite(it.unitCostEur) && it.unitCostEur > 0
+              ? Number(it.unitCostEur)
+              : meta.unitCostEur;
+          const totalEur = Number((unitCostEur * qty).toFixed(2));
+          const originRda = (it.originRda || '').trim() || meta.originRda;
+          const originPo = (it.originPo || '').trim() || meta.originPo;
+          const originRef = (it.originRef || '').trim() || [originRda, originPo].filter(Boolean).join(' · ');
+
+          return {
+            partNumber: String(it.partNumber || '').trim(),
+            description: String(it.description || '').trim(),
+            quantity: qty,
+            unitM: String(it.unitM || meta.unitM || 'UN').trim() || 'UN',
+            unitCostEur,
+            totalEur,
+            originRda,
+            originPo,
+            originRef,
+          };
+        });
+
+      if (normalizedItems.length === 0) {
+        return { success: false, error: 'Forneça pelo menos um artigo válido com quantidade maior que zero.' };
+      }
+
+      const now = new Date();
       const todayStr = getTodayDateDDMMYYYY();
+      const transferId = formatTransferVoucherId(now);
+      const existingTransfers = Array.isArray(current.transferencias) ? current.transferencias : [];
+      const maxSeq = existingTransfers.reduce(
+        (acc, tr) => Math.max(acc, Number(tr.sequenceNumber || 0)),
+        existingTransfers.length
+      );
+      const sequenceNumber = maxSeq + 1;
+
       const originLoc =
         originWarehouse === 'PEMBA'
           ? 'ARMAZÉM PEMBA'
@@ -4702,58 +4885,102 @@ export async function submitStockTransfer(params: {
           ? 'ARMAZÉM AFUNGI'
           : 'ARMAZÉM MAPUTO';
 
-      // 1. Processa a Saída no Armazém de Origem
-      const rawSaida: Partial<SaidaRecord> & { LOCATION?: string } = {
-        DATE: todayStr,
-        'N.S / PART NUMBER': partNumber,
-        'DESCRIPTION / SHORT TEXT': description,
-        QTD: quantity,
-        'UN. M': params.unitM || 'UN',
-        LOCATION: originLoc,
-        REQUESTOR: `Transferência para ${destinationWarehouse}`,
-        OBSERVATIONS: `Transferência Interna de Stock: ${originWarehouse} -> ${destinationWarehouse}. ${notes || ''}`,
-        'ORDEM DE TRABALHO': `TRF-${Date.now().toString().slice(-6)}`,
-        'TIPO DE MANUTENÇÃO': 'M.PREVENTIVA',
-      };
+      const cleanReason = String(reasonOrGuide || notes || '').trim();
+      const createdSaidas: SaidaRecord[] = [];
+      const createdEntradas: EntradaRecord[] = [];
 
-      const { formattedSaida } = atomicProcessSaidaItem(current, rawSaida, 0);
-      current.saidas = [...(current.saidas || []), formattedSaida];
+      normalizedItems.forEach((line, idx) => {
+        const unitMzn = Number((line.unitCostEur * DEFAULT_EUR_MZN_EXCHANGE_RATE).toFixed(2));
+        const totalMzn = Number((line.totalEur * DEFAULT_EUR_MZN_EXCHANGE_RATE).toFixed(2));
 
-      // 2. Processa a Entrada no Armazém de Destino
-      const rawEntrada: Partial<EntradaRecord> & { LOCATION?: string; 'Nº GUIA / FATURA'?: string } = {
-        DATE: todayStr,
-        'N.S / PART NUMBER': partNumber,
-        'DESCRIPTION / SHORT TEXT': description,
-        QTD: quantity,
-        'UN. M': params.unitM || 'UN',
-        LOCATION: destLoc,
-        SUPPLIER: `Armazém Origem: ${originWarehouse}`,
-        OBSERVATIONS: `Recebimento de Transferência: ${originWarehouse} -> ${destinationWarehouse}. ${notes || ''}`,
-        'Nº GUIA / FATURA': `GUIA-TRF-${Date.now().toString().slice(-6)}`,
-      };
+        // 1. Processa a Saída no Armazém de Origem
+        const rawSaida: Partial<SaidaRecord> & { LOCATION?: string } = {
+          DATE: todayStr,
+          'N.S / PART NUMBER': line.partNumber,
+          'DESCRIPTION / SHORT TEXT': line.description,
+          QTD: line.quantity,
+          'UN. M': line.unitM,
+          'UNIT PRICE EUR': line.unitCostEur,
+          'TOTAL PRICE EUR': line.totalEur,
+          'UNIT PRICE MZN': unitMzn,
+          'TOTAL PRICE MZN': totalMzn,
+          LOCATION: originLoc,
+          REQUESTOR: receivedBy
+            ? `Transferência para ${destinationWarehouse} (${receivedBy})`
+            : `Transferência para ${destinationWarehouse}`,
+          OBSERVATIONS: `Transferência ${transferId}: ${originWarehouse} -> ${destinationWarehouse}.${cleanReason ? ` ${cleanReason}` : ''}`,
+          'ORDEM DE TRABALHO': transferId,
+          'TIPO DE MANUTENÇÃO': 'M.PREVENTIVA',
+        };
 
-      const { formattedEntrada } = atomicProcessEntradaItem(current, rawEntrada, 0);
-      current.entradas = [...(current.entradas || []), formattedEntrada];
+        const { formattedSaida } = atomicProcessSaidaItem(current, rawSaida, idx);
+        current.saidas = [...(current.saidas || []), formattedSaida];
+        createdSaidas.push(formattedSaida);
 
-      // 3. Cria o registo oficial de Transferência
+        // 2. Processa a Entrada no Armazém de Destino
+        const rawEntrada: Partial<EntradaRecord> & { LOCATION?: string; 'Nº GUIA / FATURA'?: string; 'Nº RDA'?: string; 'PO Nº'?: string } = {
+          DATE: todayStr,
+          'N.S / PART NUMBER': line.partNumber,
+          'DESCRIPTION / SHORT TEXT': line.description,
+          QTD: line.quantity,
+          'UN. M': line.unitM,
+          'UNIT PRICE EUR': line.unitCostEur,
+          'TOTAL PRICE EUR': line.totalEur,
+          'UNIT PRICE MZN': unitMzn,
+          'TOTAL PRICE MZN': totalMzn,
+          LOCATION: destLoc,
+          SUPPLIER: `Armazém Origem: ${originWarehouse}`,
+          OBSERVATIONS: `Recebimento de Transferência ${transferId}: ${originWarehouse} -> ${destinationWarehouse}.${cleanReason ? ` ${cleanReason}` : ''}`,
+          'Nº GUIA / FATURA': transferId,
+          ...(line.originRda ? { 'Nº RDA': line.originRda } : {}),
+          ...(line.originPo ? { 'PO Nº': line.originPo } : {}),
+        };
+
+        const { formattedEntrada } = atomicProcessEntradaItem(current, rawEntrada, idx);
+        current.entradas = [...(current.entradas || []), formattedEntrada];
+        createdEntradas.push(formattedEntrada);
+      });
+
+      const firstItem = normalizedItems[0];
+      const totalUnits = normalizedItems.reduce((sum, it) => sum + Number(it.quantity || 0), 0);
+      const totalValueEur = Number(
+        normalizedItems.reduce((sum, it) => sum + Number(it.totalEur || 0), 0).toFixed(2)
+      );
+
+      // 3. Cria o registo oficial de Transferência com todos os dados do comprovativo
       const newTransfer: StockTransferRecord = {
-        id: `TRF_${Date.now()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-        _rowNumber: (current.transferencias || []).length + 2,
+        id: transferId,
+        sequenceNumber,
+        _rowNumber: existingTransfers.length + 2,
         date: todayStr,
-        partNumber: partNumber || formattedSaida['N.S / PART NUMBER'] || '',
-        description: description || formattedSaida['DESCRIPTION / SHORT TEXT'] || '',
-        quantity,
-        unitM: params.unitM || formattedSaida['UN. M'] || 'UN',
+        partNumber: firstItem.partNumber,
+        description:
+          normalizedItems.length === 1
+            ? firstItem.description
+            : `${firstItem.description} (+${normalizedItems.length - 1})`,
+        quantity: totalUnits,
+        unitM: firstItem.unitM || 'UN',
         originWarehouse,
         destinationWarehouse,
+        originLabel: originLabel?.trim() || undefined,
         requestedBy: requestedBy || 'Warehouse Manager',
+        receivedBy: receivedBy?.trim() || '',
+        reasonOrGuide: cleanReason || 'traslado',
+        unitCostEur: firstItem.unitCostEur,
+        totalValueEur,
+        originRda: firstItem.originRda || '',
+        originPo: firstItem.originPo || '',
+        items: normalizedItems,
         status: 'CONCLUIDO',
-        notes: notes || `Transferência direta de ${quantity} ${params.unitM || 'UN'} efetuada com sucesso.`,
-        saidaId: formattedSaida._id,
-        entradaId: formattedEntrada._id,
+        notes: cleanReason || `Transferência direta de ${totalUnits} ${firstItem.unitM || 'UN'} efetuada com sucesso.`,
+        saidaId: createdSaidas[0]?._id,
+        entradaId: createdEntradas[0]?._id,
+        saidaIds: createdSaidas.map((s) => s._id).filter(Boolean) as string[],
+        entradaIds: createdEntradas.map((e) => e._id).filter(Boolean) as string[],
+        generatedAt: now.toISOString(),
       };
 
-      current.transferencias = [newTransfer, ...(current.transferencias || [])];
+      current.transferencias = [newTransfer, ...existingTransfers];
 
       // Persistência local e notificação de alteração na UI
       stampLocalMutationMetadata(current);
@@ -4761,14 +4988,16 @@ export async function submitStockTransfer(params: {
       saveToIndexedDB(current).catch((err) => console.warn('[IndexedDB Transfer]:', err));
       notifyDatabaseChanged(current, 'submitStockTransfer');
 
-      // Servidor local
+      // Servidor local (suporta 1 ou múltiplos artigos)
       fetch('/api/transfers', {
         method: 'POST',
         headers: getAuthorRequestHeaders(),
         body: JSON.stringify({
           transfer: newTransfer,
-          saida: formattedSaida,
-          entrada: formattedEntrada,
+          saida: createdSaidas[0],
+          entrada: createdEntradas[0],
+          saidas: createdSaidas,
+          entradas: createdEntradas,
           updatedBy: getCurrentAuthorSnapshot().name,
         }),
       })
@@ -4779,7 +5008,7 @@ export async function submitStockTransfer(params: {
         })
         .catch((err) => {
           console.warn('[Server Transfer Error]:', err);
-          saveMasterDatabaseToServer(current, 'User', `Transferência ${newTransfer.partNumber}`);
+          saveMasterDatabaseToServer(current, 'User', `Transferência ${newTransfer.id}`);
         });
 
       return { success: true, transfer: newTransfer };
@@ -8440,6 +8669,7 @@ export const sheetsService = {
   getWarehouseWebAppUrl,
   syncWarehouseWebAppUrlsFromServer,
   submitStockTransfer,
+  lookupTransferItemMetadata,
   isFixedDatabase: () => Boolean(getCachedDatabase().isFixedDatabase || getCachedDatabase().stocks?.length > 0),
 };
 
