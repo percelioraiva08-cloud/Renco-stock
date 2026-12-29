@@ -1545,7 +1545,12 @@ export async function saveMasterDatabaseToServer(
       } catch {}
       return { success: true, message: data.message, version: data.version };
     }
-    return { success: false, message: 'Servidor retornou erro ao gravar base mestre' };
+    let errorMsg = `Servidor retornou erro ao gravar base mestre (HTTP ${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.error) errorMsg = String(errJson.error);
+    } catch {}
+    return { success: false, message: errorMsg };
   } catch (e: any) {
     return { success: false, message: e.message };
   }

@@ -1,18 +1,24 @@
 /**
- * Código Oficial do Google Apps Script v3.1 — EXCLUSIVO Folha de Gestão de Armazém Pemba
- * Inclui módulo "RASTREIO DE RDA" (aba 'RASTREIO RDA' · Destino Final: Armazém Pemba).
+ * Código Oficial do Google Apps Script v3.2 — EXCLUSIVO Folha de Gestão de Armazém Pemba
+ * Inclui módulo "RASTREIO DE RDA" (aba 'RASTREIO RDA' · Destino Final: Armazém Pemba) e suporte a importação de PO em PDF.
  * Para Afungi e Maputo utilize getOfficialAppsScriptCode(warehouseName) (v3.0 padrão, sem RASTREIO RDA).
  */
 export const OFFICIAL_APPS_SCRIPT_CODE = `/**
  * RENCO Pemba - Gestão de Stock | Projeto 8900
- * Google Apps Script Web App - Versão v3.1 (EXCLUSIVO FOLHA GESTÃO DE ARMAZÉM PEMBA)
+ * Google Apps Script Web App - Versão v3.2 (EXCLUSIVO FOLHA GESTÃO DE ARMAZÉM PEMBA)
+ *
+ * NOVIDADES v3.2 (EXCLUSIVO ARMAZÉM PEMBA — IMPORTAÇÃO DE PO EM PDF & RASTREIO DE RDA)
+ *  - Suporte nativo para gravação de PO a partir de PDF na aba 'RASTREIO RDA':
+ *    • POST action=updateRastreioRDA agora aceita também PO Nº (Coluna D), PO DATE (Coluna E),
+ *      SUPPLIER APROV (Coluna I) e PREV ENTREGA (Coluna J) — apenas quando preenchidos (nunca apaga dados existentes com campos vazios).
+ *    • Mantém atualização das colunas K (ENTRADA W.H MAPUTO), L (ENTRADA W.H ITALY), M (ENTRADA W.H PEMBA) e O (STATUS).
+ *    • NUNCA escreve nas colunas calculadas G (DAYS OF WAITING PO) nem N (PREV VENCIDA).
+ *  - Melhoria na atualização da aba 'RDA' (PO DATE, SUPPLIER NAME, UNIT/TOTAL PRICE MZN e EUR sem IVA, ASSET Nº, MACHINE BRAND & MODEL).
  *
  * NOVIDADES v3.1 (EXCLUSIVO ARMAZÉM PEMBA — DESTINO FINAL: PEMBA)
  *  - Suporte nativo para o módulo "RASTREIO DE RDA" na aba 'RASTREIO RDA' (colunas A a O) da folha de Gestão de Armazém Pemba:
  *    • GET ?action=getRastreioRDA  -> lê todas as linhas da aba 'RASTREIO RDA' (colunas A:O) com número de linha real.
- *    • POST action=updateRastreioRDA -> atualiza EXCLUSIVAMENTE as colunas K (ENTRADA W.H MAPUTO),
- *      L (ENTRADA W.H ITALY), M (ENTRADA W.H PEMBA) e O (STATUS) por Nº RDA + PO Nº (item único ou todos os itens da RDA).
- *    • NUNCA escreve nas colunas calculadas G (DAYS OF WAITING PO) nem N (PREV VENCIDA).
+ *    • POST action=updateRastreioRDA -> atualiza linhas por Nº RDA + PO Nº (item único ou todos os itens da RDA).
  *  - NOTA: Não é necessário instalar o módulo RASTREIO DE RDA nas folhas de Afungi ou Maputo.
  *
  * NOVIDADES v3.0
@@ -34,11 +40,11 @@ export const OFFICIAL_APPS_SCRIPT_CODE = `/**
  *  2. Extensões > Apps Script. Se existir 'macros.gs', apague-o.
  *  3. Ctrl+A no Code.gs, apague, cole este código e guarde (Ctrl+S).
  *  4. Implementar > Gerir implementações > Lápis > Versão: Nova versão > Implementar.
- *  5. Teste: abra o URL /exec?action=ping  -> tem de mostrar "version":"v3.1".
+ *  5. Teste: abra o URL /exec?action=ping  -> tem de mostrar "version":"v3.2".
  *  6. Corra a migração uma vez (botão na app, ou /exec?action=migrateIds no navegador).
  */
 
-var VERSION = 'v3.1';
+var VERSION = 'v3.2';
 var META = ['_id', 'updatedAt', 'deleted'];
 var SHEET_KEYS = ['STOCKS', 'ENTRADAS', 'SAIDA', 'RDA', 'EQUIPAMENTOS', 'USUARIOS'];
 
@@ -882,6 +888,16 @@ function updateRecord(ss, key, req) {
         val = data['SUPPLIER NAME'] || data.SUPPLIER;
       } else if (hUpper === 'PO Nº' && (data.PO !== undefined || data['PO Nº'] !== undefined || data['Nº PO'] !== undefined)) {
         val = data['PO Nº'] || data['Nº PO'] || data.PO;
+      } else if ((hUpper === 'PO DATE' || hkKey === 'PO DATE') && (data['PO DATE'] !== undefined || data.poDate !== undefined)) {
+        val = data['PO DATE'] || data.poDate;
+      } else if ((hUpper === 'UNIT PRICE MZN' || hkKey === 'UNIT PRICE MZN') && data['UNIT PRICE MZN'] !== undefined) {
+        val = data['UNIT PRICE MZN'];
+      } else if ((hUpper === 'TOTAL PRICE MZN' || hkKey === 'TOTAL PRICE MZN') && data['TOTAL PRICE MZN'] !== undefined) {
+        val = data['TOTAL PRICE MZN'];
+      } else if ((hUpper === 'UNIT PRICE EUR' || hkKey === 'UNIT PRICE EUR') && data['UNIT PRICE EUR'] !== undefined) {
+        val = data['UNIT PRICE EUR'];
+      } else if ((hUpper === 'TOTAL PRICE EUR' || hkKey === 'TOTAL PRICE EUR') && data['TOTAL PRICE EUR'] !== undefined) {
+        val = data['TOTAL PRICE EUR'];
       } else if (hkKey === 'TIPO DE MANUTENÇÃO' && data['TIPO DE MANUTENÇÃO'] === '') {
         val = '';
       } else if (hkKey === 'ORDEM DE TRABALHO' && data['ORDEM DE TRABALHO'] === '') {
@@ -1230,7 +1246,7 @@ function executeAction(ss, action, req) {
 // ============================================================
 // MÓDULO RASTREIO DE RDA — EXCLUSIVO FOLHA GESTÃO DE ARMAZÉM PEMBA
 // Aba 'RASTREIO RDA', Colunas A:O | Destino Final: Pemba
-// Escrita estritamente limitada às colunas K, L, M e O.
+// Escrita estritamente limitada às colunas D, E, I, J (PO, apenas não-vazios) e K, L, M, O (rastreio).
 // Colunas calculadas G (DAYS OF WAITING PO) e N (PREV VENCIDA) são APENAS lidas.
 // ============================================================
 function findRastreioSheet(ss, requestedName) {
@@ -1272,13 +1288,27 @@ function detectRastreioHeaderRow(values) {
 }
 
 function resolveRastreioWritableCols(rawHeaders) {
-  var cols = { rda: 1, po: 3, maputo: 11, italy: 12, pemba: 13, status: 15 };
+  var cols = {
+    rda: 1,
+    po: 3,
+    poCol: 4,
+    poDate: 5,
+    supplier: 9,
+    prevEntrega: 10,
+    maputo: 11,
+    italy: 12,
+    pemba: 13,
+    status: 15
+  };
   if (!rawHeaders || !rawHeaders.length) return cols;
   for (var i = 0; i < rawHeaders.length; i++) {
     var h = norm(rawHeaders[i]);
     if (!h) continue;
     if (h === 'Nº RDA' || h === 'N RDA' || h === 'NR RDA' || h === 'RDA Nº' || h === 'RDA NO') cols.rda = i;
-    else if (h === 'PO Nº' || h === 'PO NO' || h === 'Nº PO' || h === 'PO') cols.po = i;
+    else if (h === 'PO Nº' || h === 'PO NO' || h === 'Nº PO' || h === 'PO') { cols.po = i; cols.poCol = i + 1; }
+    else if (h === 'PO DATE' || h === 'DATA PO' || h === 'DATA DA PO') cols.poDate = i + 1;
+    else if (h.indexOf('SUPPLIER') >= 0 || h.indexOf('FORNECEDOR') >= 0) cols.supplier = i + 1;
+    else if ((h.indexOf('PREV') >= 0 && h.indexOf('VENC') < 0) || h.indexOf('ENTREGA') >= 0 || h.indexOf('DELIVERY') >= 0) cols.prevEntrega = i + 1;
     else if (h.indexOf('MAPUTO') >= 0 && (h.indexOf('ENTRADA') >= 0 || h.indexOf('W.H') >= 0 || h.indexOf('WH') >= 0)) cols.maputo = i + 1;
     else if ((h.indexOf('ITALY') >= 0 || h.indexOf('ITALIA') >= 0 || h.indexOf('ITÁLIA') >= 0) && (h.indexOf('ENTRADA') >= 0 || h.indexOf('W.H') >= 0 || h.indexOf('WH') >= 0)) cols.italy = i + 1;
     else if (h.indexOf('PEMBA') >= 0 && (h.indexOf('ENTRADA') >= 0 || h.indexOf('W.H') >= 0 || h.indexOf('WH') >= 0)) cols.pemba = i + 1;
@@ -1406,8 +1436,20 @@ function updateRastreioRDARecords(ss, req) {
     ? d.updates
     : ((raw.updates && typeof raw.updates === 'object') ? raw.updates : d);
 
-  // APENAS colunas permitidas: K (ENTRADA W.H MAPUTO), L (ENTRADA W.H ITALY), M (ENTRADA W.H PEMBA) e O (STATUS).
+  // Colunas permitidas:
+  // - Dados da PO (apenas escritos se não vazios, nunca apagam dados existentes): D (PO Nº), E (PO DATE), I (SUPPLIER APROV), J (PREV ENTREGA)
+  // - Dados de rastreio: K (ENTRADA W.H MAPUTO), L (ENTRADA W.H ITALY), M (ENTRADA W.H PEMBA) e O (STATUS)
   // NUNCA escrever em G (DAYS OF WAITING PO) nem N (PREV VENCIDA).
+  var poNoUpdateRaw = updates.poNo !== undefined ? updates.poNo : (updates['PO Nº'] !== undefined ? updates['PO Nº'] : undefined);
+  var poDateUpdateRaw = updates.poDate !== undefined ? updates.poDate : (updates['PO DATE'] !== undefined ? updates['PO DATE'] : undefined);
+  var supplierUpdateRaw = updates.supplierAprov !== undefined ? updates.supplierAprov : (updates['SUPPLIER APROV'] !== undefined ? updates['SUPPLIER APROV'] : undefined);
+  var prevEntregaUpdateRaw = updates.prevEntrega !== undefined ? updates.prevEntrega : (updates['PREV ENTREGA'] !== undefined ? updates['PREV ENTREGA'] : undefined);
+
+  var poNoVal = poNoUpdateRaw !== undefined && poNoUpdateRaw !== null ? String(poNoUpdateRaw).trim() : '';
+  var poDateVal = poDateUpdateRaw !== undefined && poDateUpdateRaw !== null ? String(poDateUpdateRaw).trim() : '';
+  var supplierVal = supplierUpdateRaw !== undefined && supplierUpdateRaw !== null ? String(supplierUpdateRaw).trim() : '';
+  var prevEntregaVal = prevEntregaUpdateRaw !== undefined && prevEntregaUpdateRaw !== null ? String(prevEntregaUpdateRaw).trim() : '';
+
   var hasStatus = updates.status !== undefined || updates['STATUS'] !== undefined;
   var hasMaputo = updates.entradaMaputo !== undefined || updates['ENTRADA W.H MAPUTO'] !== undefined;
   var hasItaly = updates.entradaItaly !== undefined || updates['ENTRADA W.H ITALY'] !== undefined;
@@ -1428,8 +1470,19 @@ function updateRastreioRDARecords(ss, req) {
     }
   }
 
+  function writeNonEmptyDateCol(rowNum, colNum, rawVal) {
+    if (rawVal === null || rawVal === undefined || String(rawVal).trim() === '') return;
+    var rng = sheet.getRange(rowNum, colNum);
+    rng.setValue(toSheetDateValue(rawVal));
+    rng.setNumberFormat('dd/mm/yyyy');
+  }
+
   for (var t = 0; t < targets.length; t++) {
     var rowNum = targets[t];
+    if (poNoVal) sheet.getRange(rowNum, colMap.poCol).setValue(poNoVal);         // Coluna D (nunca limpa com vazio)
+    if (poDateVal) writeNonEmptyDateCol(rowNum, colMap.poDate, poDateVal);       // Coluna E (nunca limpa com vazio)
+    if (supplierVal) sheet.getRange(rowNum, colMap.supplier).setValue(supplierVal); // Coluna I (nunca limpa com vazio)
+    if (prevEntregaVal) writeNonEmptyDateCol(rowNum, colMap.prevEntrega, prevEntregaVal); // Coluna J (nunca limpa com vazio)
     if (hasMaputo) writeDateCol(rowNum, colMap.maputo, maputoVal); // Coluna K
     if (hasItaly) writeDateCol(rowNum, colMap.italy, italyVal);     // Coluna L
     if (hasPemba) writeDateCol(rowNum, colMap.pemba, pembaVal);     // Coluna M
@@ -1650,7 +1703,7 @@ export function isPembaAppsScriptTarget(warehouseName?: string): boolean {
 
 /**
  * Devolve o código Code.gs adequado à folha selecionada:
- * - Armazém Pemba: Versão v3.1 (com módulo exclusivo RASTREIO DE RDA · Destino Final: Pemba).
+ * - Armazém Pemba: Versão v3.2 (com módulo exclusivo RASTREIO DE RDA · Destino Final: Pemba e suporte a PO em PDF).
  * - Afungi / Maputo: Versão v3.0 padrão (sem o módulo RASTREIO DE RDA).
  */
 export function getOfficialAppsScriptCode(warehouseName?: string): string {
@@ -1662,11 +1715,11 @@ export function getOfficialAppsScriptCode(warehouseName?: string): string {
   const label = String(warehouseName || 'Afungi / Maputo').trim();
   return OFFICIAL_APPS_SCRIPT_CODE
     .replace(
-      /Google Apps Script Web App - Versão v3\.1 \(EXCLUSIVO FOLHA GESTÃO DE ARMAZÉM PEMBA\)[\s\S]*?NOVIDADES v3\.0/,
-      `Google Apps Script Web App - Versão v3.0 (Folha Armazém ${label} — Padrão)\n *\n * NOTA: O módulo "RASTREIO DE RDA" (v3.1) é exclusivo da folha de Gestão de Armazém Pemba (destino final: Pemba).\n *\n * NOVIDADES v3.0`
+      /Google Apps Script Web App - Versão v3\.2 \(EXCLUSIVO FOLHA GESTÃO DE ARMAZÉM PEMBA\)[\s\S]*?NOVIDADES v3\.0/,
+      `Google Apps Script Web App - Versão v3.0 (Folha Armazém ${label} — Padrão)\n *\n * NOTA: O módulo "RASTREIO DE RDA" (v3.2) é exclusivo da folha de Gestão de Armazém Pemba (destino final: Pemba).\n *\n * NOVIDADES v3.0`
     )
-    .replace("var VERSION = 'v3.1';", "var VERSION = 'v3.0';")
-    .replace('"version":"v3.1"', '"version":"v3.0"')
+    .replace("var VERSION = 'v3.2';", "var VERSION = 'v3.0';")
+    .replace('"version":"v3.2"', '"version":"v3.0"')
     .replace(/\s*\/\/ === RASTREIO_RDA_POST_START ===[\s\S]*?\/\/ === RASTREIO_RDA_POST_END ===/, '')
     .replace(/\s*\/\/ === RASTREIO_RDA_MODULE_START ===[\s\S]*?\/\/ === RASTREIO_RDA_MODULE_END ===/, '')
     .replace(/\s*\/\/ === RASTREIO_RDA_GET_START ===[\s\S]*?\/\/ === RASTREIO_RDA_GET_END ===/, '');

@@ -12,6 +12,19 @@ export interface TrackingProfile {
   accessMode: TrackingAccessMode;
 }
 
+export interface RdaMaterialItem {
+  description: string;
+  partNumber: string;
+  poNo?: string;
+  qtdRequested?: number | string;
+  unitM?: string;
+  purchaseSite?: string;
+  unitPriceMzn?: number;
+  totalPriceMzn?: number;
+  unitPriceEur?: number;
+  totalPriceEur?: number;
+}
+
 export interface RdaTrackingRow {
   rowKey: string;
   rowNumber: number;
@@ -35,6 +48,12 @@ export interface RdaTrackingRow {
   qtdRequested?: number | string;
   unitM?: string;
   warehouseId?: string;
+  purchaseSite?: string;
+  unitPriceMzn?: number;
+  totalPriceMzn?: number;
+  unitPriceEur?: number;
+  totalPriceEur?: number;
+  materialItems?: RdaMaterialItem[];
 }
 
 export interface RdaTrackingGroup {
@@ -58,6 +77,10 @@ export interface RdaTrackingGroup {
   isHighWaitingPo: boolean;
   itemCount: number;
   items: RdaTrackingRow[];
+  purchaseSite?: string;
+  totalValueMzn?: number;
+  totalValueEur?: number;
+  materialItems?: RdaMaterialItem[];
 }
 
 export interface TrackingRdasResponse {

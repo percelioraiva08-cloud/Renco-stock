@@ -8,6 +8,19 @@ import {
   upsertOverride,
 } from './rdaTrackingDb.ts';
 
+export interface RdaMaterialItem {
+  description: string;
+  partNumber: string;
+  poNo?: string;
+  qtdRequested?: number | string;
+  unitM?: string;
+  purchaseSite?: string;
+  unitPriceMzn?: number | null;
+  totalPriceMzn?: number | null;
+  unitPriceEur?: number | null;
+  totalPriceEur?: number | null;
+}
+
 export interface RdaTrackingRow {
   rowKey: string;
   rowNumber: number;
@@ -32,6 +45,12 @@ export interface RdaTrackingRow {
   qtdRequested?: number | string;
   unitM?: string;
   warehouseId?: string;
+  purchaseSite?: string;
+  unitPriceMzn?: number | null;
+  totalPriceMzn?: number | null;
+  unitPriceEur?: number | null;
+  totalPriceEur?: number | null;
+  materialItems?: RdaMaterialItem[];
 }
 
 export interface RdaTrackingGroup {
@@ -55,6 +74,10 @@ export interface RdaTrackingGroup {
   isHighWaitingPo: boolean;
   itemCount: number;
   items: RdaTrackingRow[];
+  purchaseSite?: string;
+  totalValueMzn?: number | null;
+  totalValueEur?: number | null;
+  materialItems?: RdaMaterialItem[];
 }
 
 export interface TrackingDataResult {
@@ -284,6 +307,10 @@ function mapRawObjectToTrackingRow(raw: Record<string, any>, fallbackRowNum: num
   const qtdRequested = pickField(raw, ['QTD REQUESTED', 'QTD\n REQUESTED', 'QTD']) || '';
   const unitM = String(pickField(raw, ['UN. M', 'UN\nM', 'UN']) || '').trim();
 
+  const purchaseSite = String(
+    pickField(raw, ['PURCHASE SITE', 'PURCHASE\n SITE', 'PURCHASE \n SITE', 'LOCAL DE COMPRA', 'LOCAL DE AQUISICAO', 'LOCAL DE AQUISIÇÃO']) || ''
+  ).trim();
+
   const rowKey = buildOverrideRowKey(rdaNo, poNo, rowNumber);
 
   return {
@@ -309,6 +336,7 @@ function mapRawObjectToTrackingRow(raw: Record<string, any>, fallbackRowNum: num
     qtdRequested: qtdRequested !== '' ? qtdRequested : undefined,
     unitM: unitM || undefined,
     warehouseId: String(raw.warehouse_id || 'PEMBA'),
+    purchaseSite: purchaseSite || undefined,
   };
 }
 
@@ -524,6 +552,274 @@ function collectAvailableStatuses(rows: RdaTrackingRow[]): string[] {
   return Array.from(set);
 }
 
+// Read-only cached lookup of PURCHASE SITE, DESCRIPTION, and PART NUMBER from the synced RDA sheet JSON files
+interface RdaSheetLookupData {
+  byRdaPo: Map<string, string>;
+  byRda: Map<string, string>;
+  materialsByRdaPo: Map<string, RdaMaterialItem[]>;
+  materialsByRda: Map<string, RdaMaterialItem[]>;
+}
+
+let cachedRdaSheetLookup: ({ signature: string } & RdaSheetLookupData) | null = null;
+
+function cleanRdaFieldValue(val: any): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  if (!s) return '';
+  const u = s.toUpperCase();
+  if (s === '-' || s === '—' || s === '--' || u === 'N/A' || u === '#N/A') return '';
+  return s;
+}
+
+function getRdaSheetLookup(): RdaSheetLookupData {
+  const warehouseFiles = [
+    path.join(process.cwd(), 'data', 'database_pemba.json'),
+    path.join(process.cwd(), 'data', 'database_afungi.json'),
+    path.join(process.cwd(), 'data', 'database_maputo.json'),
+  ];
+  const masterFile = path.join(process.cwd(), 'data', 'master_stock_database.json');
+  const files = [...warehouseFiles, masterFile];
+
+  const sigParts: string[] = [];
+  for (const f of files) {
+    try {
+      const st = fs.statSync(f);
+      sigParts.push(`${f}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      sigParts.push(`${f}:missing`);
+    }
+  }
+  const signature = sigParts.join('|');
+  if (cachedRdaSheetLookup && cachedRdaSheetLookup.signature === signature) {
+    return {
+      byRdaPo: cachedRdaSheetLookup.byRdaPo,
+      byRda: cachedRdaSheetLookup.byRda,
+      materialsByRdaPo: cachedRdaSheetLookup.materialsByRdaPo,
+      materialsByRda: cachedRdaSheetLookup.materialsByRda,
+    };
+  }
+
+  const byRdaPo = new Map<string, string>();
+  const byRda = new Map<string, string>();
+  const materialsByRdaPo = new Map<string, RdaMaterialItem[]>();
+  const materialsByRda = new Map<string, RdaMaterialItem[]>();
+  const rdasLoadedFromWarehouseFiles = new Set<string>();
+
+  for (const f of files) {
+    if (!fs.existsSync(f)) continue;
+    const isMasterFallback = f === masterFile;
+    const seenIdsInFile = new Set<string>();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(f, 'utf-8'));
+      const rdaRows = Array.isArray(parsed?.rda) ? parsed.rda : [];
+      for (const r of rdaRows) {
+        if (!r || typeof r !== 'object' || r.deleted === true) continue;
+        const rdaNo = String(
+          r['Nº RDA'] ?? r['N° RDA'] ?? r['N RDA'] ?? r['RDA Nº'] ?? r['RDA NO'] ?? r['RDA'] ?? ''
+        )
+          .trim()
+          .toUpperCase();
+        if (!rdaNo) continue;
+
+        if (isMasterFallback && rdasLoadedFromWarehouseFiles.has(rdaNo)) {
+          continue;
+        }
+        if (!isMasterFallback) {
+          rdasLoadedFromWarehouseFiles.add(rdaNo);
+        }
+
+        const recId = r._id ? String(r._id).trim() : '';
+        if (recId) {
+          if (seenIdsInFile.has(recId)) continue;
+          seenIdsInFile.add(recId);
+        }
+
+        const poNo = String(r['PO Nº'] ?? r['PO N°'] ?? r['PO NO'] ?? r['Nº PO'] ?? r['PO'] ?? '')
+          .trim()
+          .toUpperCase();
+
+        const site = cleanRdaFieldValue(
+          r['PURCHASE SITE'] ??
+            r['PURCHASE\n SITE'] ??
+            r['PURCHASE \n SITE'] ??
+            r['Purchase Site'] ??
+            r['LOCAL DE COMPRA'] ??
+            r['LOCAL DE AQUISIÇÃO']
+        );
+
+        if (site) {
+          if (poNo) {
+            const k = `${rdaNo}|${poNo}`;
+            if (!byRdaPo.has(k)) byRdaPo.set(k, site);
+          }
+          if (!byRda.has(rdaNo)) byRda.set(rdaNo, site);
+        }
+
+        const description = cleanRdaFieldValue(
+          r['DESCRIPTION / SHORT TEXT'] ??
+            r['DESCRIPTION'] ??
+            r['DESCRIÇÃO'] ??
+            r['DESCRICAO'] ??
+            r['MATERIAL']
+        );
+        const partNumber = cleanRdaFieldValue(
+          r['N.S PART NUMBER'] ??
+            r['N.S \n PART NUMBER'] ??
+            r['N.S / PART NUMBER'] ??
+            r['PART NUMBER'] ??
+            r['PN']
+        );
+        const rawQty = r['QTD REQUESTED'] ?? r['QTD\n REQUESTED'] ?? r['QTD'];
+        const qtdRequested =
+          rawQty !== undefined && rawQty !== null && String(rawQty).trim() !== ''
+            ? rawQty
+            : undefined;
+        const unitM = cleanRdaFieldValue(r['UN. M'] ?? r['UN\nM'] ?? r['UN']);
+        const unitPriceMzn = parseNumericCell(r['UNIT PRICE MZN'] ?? r['UNIT\n PRICE MZN']);
+        const totalPriceMzn = parseNumericCell(r['TOTAL PRICE MZN'] ?? r['TOTAL\n PRICE MZN']);
+        const unitPriceEur = parseNumericCell(r['UNIT PRICE EUR'] ?? r['UNIT\n PRICE EUR']);
+        const totalPriceEur = parseNumericCell(r['TOTAL PRICE EUR'] ?? r['TOTAL\n PRICE EUR']);
+
+        if (description || partNumber || unitPriceMzn || totalPriceMzn || unitPriceEur || totalPriceEur) {
+          const item: RdaMaterialItem = {
+            description,
+            partNumber,
+            ...(poNo ? { poNo } : {}),
+            ...(qtdRequested !== undefined ? { qtdRequested } : {}),
+            ...(unitM ? { unitM } : {}),
+            ...(site ? { purchaseSite: site } : {}),
+            ...(unitPriceMzn !== null && unitPriceMzn > 0 ? { unitPriceMzn } : {}),
+            ...(totalPriceMzn !== null && totalPriceMzn > 0 ? { totalPriceMzn } : {}),
+            ...(unitPriceEur !== null && unitPriceEur > 0 ? { unitPriceEur } : {}),
+            ...(totalPriceEur !== null && totalPriceEur > 0 ? { totalPriceEur } : {}),
+          };
+          const rdaList = materialsByRda.get(rdaNo) || [];
+          rdaList.push(item);
+          materialsByRda.set(rdaNo, rdaList);
+
+          if (poNo) {
+            const k = `${rdaNo}|${poNo}`;
+            const poList = materialsByRdaPo.get(k) || [];
+            poList.push(item);
+            materialsByRdaPo.set(k, poList);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[RDA Tracking] Falha ao ler dados da folha RDA local:', err);
+    }
+  }
+
+  cachedRdaSheetLookup = { signature, byRdaPo, byRda, materialsByRdaPo, materialsByRda };
+  return { byRdaPo, byRda, materialsByRdaPo, materialsByRda };
+}
+
+function enrichRowsWithPurchaseSite(rows: RdaTrackingRow[]): RdaTrackingRow[] {
+  if (!rows.length) return rows;
+  const { byRdaPo, byRda, materialsByRdaPo, materialsByRda } = getRdaSheetLookup();
+  if (
+    byRda.size === 0 &&
+    byRdaPo.size === 0 &&
+    materialsByRda.size === 0 &&
+    materialsByRdaPo.size === 0
+  ) {
+    return rows;
+  }
+
+  const keyCounts = new Map<string, number>();
+  for (const row of rows) {
+    const rdaKey = String(row.rdaNo || '').trim().toUpperCase();
+    const poKey = String(row.poNo || '').trim().toUpperCase();
+    const matchKey = poKey && materialsByRdaPo.has(`${rdaKey}|${poKey}`) ? `${rdaKey}|${poKey}` : rdaKey;
+    keyCounts.set(matchKey, (keyCounts.get(matchKey) || 0) + 1);
+  }
+
+  const seenIndices = new Map<string, number>();
+
+  return rows.map((row) => {
+    const rdaKey = String(row.rdaNo || '').trim().toUpperCase();
+    const poKey = String(row.poNo || '').trim().toUpperCase();
+
+    const existingSite = cleanRdaFieldValue(row.purchaseSite);
+    const foundSite =
+      existingSite ||
+      (poKey ? byRdaPo.get(`${rdaKey}|${poKey}`) : undefined) ||
+      byRda.get(rdaKey);
+
+    const hasPoMaterials = Boolean(poKey && materialsByRdaPo.has(`${rdaKey}|${poKey}`));
+    const matchKey = hasPoMaterials ? `${rdaKey}|${poKey}` : rdaKey;
+    const matchedMaterials = hasPoMaterials
+      ? materialsByRdaPo.get(`${rdaKey}|${poKey}`) || []
+      : materialsByRda.get(rdaKey) || [];
+
+    const occurrenceIdx = seenIndices.get(matchKey) || 0;
+    seenIndices.set(matchKey, occurrenceIdx + 1);
+    const totalRowsForKey = keyCounts.get(matchKey) || 1;
+
+    const existingDesc = cleanRdaFieldValue(row.description);
+    const existingPn = cleanRdaFieldValue(row.partNumber);
+
+    let description = row.description;
+    let partNumber = row.partNumber;
+    let qtdRequested = row.qtdRequested;
+    let unitM = row.unitM;
+    let unitPriceMzn = row.unitPriceMzn;
+    let totalPriceMzn = row.totalPriceMzn;
+    let unitPriceEur = row.unitPriceEur;
+    let totalPriceEur = row.totalPriceEur;
+    let materialItems = row.materialItems;
+
+    if (matchedMaterials.length > 0) {
+      if (totalRowsForKey === 1) {
+        materialItems = matchedMaterials;
+        const primary = matchedMaterials[0];
+        if (!existingDesc && primary.description) description = primary.description;
+        if (!existingPn && primary.partNumber) partNumber = primary.partNumber;
+        const sumMzn = matchedMaterials.reduce((acc, m) => acc + (Number(m.totalPriceMzn) || 0), 0);
+        const sumEur = matchedMaterials.reduce((acc, m) => acc + (Number(m.totalPriceEur) || 0), 0);
+        if (sumMzn > 0 && !totalPriceMzn) totalPriceMzn = Math.round(sumMzn * 100) / 100;
+        if (sumEur > 0 && !totalPriceEur) totalPriceEur = Math.round(sumEur * 100) / 100;
+        if (matchedMaterials.length === 1) {
+          if (qtdRequested === undefined && primary.qtdRequested !== undefined) {
+            qtdRequested = primary.qtdRequested;
+          }
+          if (!unitM && primary.unitM) unitM = primary.unitM;
+          if (!unitPriceMzn && primary.unitPriceMzn) unitPriceMzn = primary.unitPriceMzn;
+          if (!unitPriceEur && primary.unitPriceEur) unitPriceEur = primary.unitPriceEur;
+        }
+      } else {
+        const mapped = matchedMaterials[occurrenceIdx] || (matchedMaterials.length === 1 ? matchedMaterials[0] : undefined);
+        if (mapped) {
+          if (!existingDesc && mapped.description) description = mapped.description;
+          if (!existingPn && mapped.partNumber) partNumber = mapped.partNumber;
+          if (qtdRequested === undefined && mapped.qtdRequested !== undefined) {
+            qtdRequested = mapped.qtdRequested;
+          }
+          if (!unitM && mapped.unitM) unitM = mapped.unitM;
+          if (!unitPriceMzn && mapped.unitPriceMzn) unitPriceMzn = mapped.unitPriceMzn;
+          if (!totalPriceMzn && mapped.totalPriceMzn) totalPriceMzn = mapped.totalPriceMzn;
+          if (!unitPriceEur && mapped.unitPriceEur) unitPriceEur = mapped.unitPriceEur;
+          if (!totalPriceEur && mapped.totalPriceEur) totalPriceEur = mapped.totalPriceEur;
+        }
+      }
+    }
+
+    return {
+      ...row,
+      ...(foundSite ? { purchaseSite: foundSite } : {}),
+      ...(description ? { description } : {}),
+      ...(partNumber ? { partNumber } : {}),
+      ...(qtdRequested !== undefined ? { qtdRequested } : {}),
+      ...(unitM ? { unitM } : {}),
+      ...(unitPriceMzn ? { unitPriceMzn } : {}),
+      ...(totalPriceMzn ? { totalPriceMzn } : {}),
+      ...(unitPriceEur ? { unitPriceEur } : {}),
+      ...(totalPriceEur ? { totalPriceEur } : {}),
+      ...(materialItems && materialItems.length > 0 ? { materialItems } : {}),
+    };
+  });
+}
+
 const RASTREIO_CANONICAL_FIELDS: Array<{ col: string; label: string; prop: keyof RdaTrackingRow }> = [
   { col: 'A', label: 'RDA DATE', prop: 'rdaDate' },
   { col: 'B', label: 'Nº RDA', prop: 'rdaNo' },
@@ -716,12 +1012,13 @@ export async function fetchAllTrackingRows(forceRefresh = false): Promise<Tracki
           discardedSamples,
         });
 
+        const enrichedRows = enrichRowsWithPurchaseSite(rows);
         const result: TrackingDataResult = {
-          rows,
+          rows: enrichedRows,
           source: 'SERVICE_ACCOUNT',
           sheetName: sa.sheetName,
           fetchedAt: new Date().toISOString(),
-          availableStatuses: collectAvailableStatuses(rows),
+          availableStatuses: collectAvailableStatuses(enrichedRows),
         };
         cachedFetch = { result, expiresAt: Date.now() + 15000 };
         return result;
@@ -799,12 +1096,13 @@ export async function fetchAllTrackingRows(forceRefresh = false): Promise<Tracki
             discardedSamples,
           });
 
+          const enrichedRows = enrichRowsWithPurchaseSite(rows);
           const result: TrackingDataResult = {
-            rows,
+            rows: enrichedRows,
             source: 'APPS_SCRIPT_RASTREIO',
             sheetName: resolvedSheetName,
             fetchedAt: new Date().toISOString(),
-            availableStatuses: collectAvailableStatuses(rows),
+            availableStatuses: collectAvailableStatuses(enrichedRows),
           };
           cachedFetch = { result, expiresAt: Date.now() + 60000 };
           return result;
@@ -1096,6 +1394,8 @@ export function groupRowsByRda(rows: RdaTrackingRow[]): RdaTrackingGroup[] {
 
   const groups: RdaTrackingGroup[] = [];
 
+  const { materialsByRda } = getRdaSheetLookup();
+
   for (const [, items] of map.entries()) {
     const first = items[0];
     const poNumbers = Array.from(new Set(items.map((i) => i.poNo).filter(Boolean)));
@@ -1129,6 +1429,17 @@ export function groupRowsByRda(rows: RdaTrackingRow[]): RdaTrackingGroup[] {
     const isOverdue = !closed && maxPrevVencida > 0;
     const isHighWaitingPo = !closed && maxDaysWaitingPo >= 15;
 
+    const rdaKey = String(first.rdaNo || '').trim().toUpperCase();
+    const groupMaterials = materialsByRda.get(rdaKey);
+    const totalValueMznRaw = groupMaterials && groupMaterials.length > 0
+      ? groupMaterials.reduce((acc, m) => acc + (Number(m.totalPriceMzn) || 0), 0)
+      : items.reduce((acc, it) => acc + (Number(it.totalPriceMzn) || 0), 0);
+    const totalValueEurRaw = groupMaterials && groupMaterials.length > 0
+      ? groupMaterials.reduce((acc, m) => acc + (Number(m.totalPriceEur) || 0), 0)
+      : items.reduce((acc, it) => acc + (Number(it.totalPriceEur) || 0), 0);
+    const totalValueMzn = totalValueMznRaw > 0 ? Math.round(totalValueMznRaw * 100) / 100 : null;
+    const totalValueEur = totalValueEurRaw > 0 ? Math.round(totalValueEurRaw * 100) / 100 : null;
+
     groups.push({
       rdaNo: first.rdaNo,
       rdaDate: firstNonEmpty((i) => i.rdaDate),
@@ -1150,6 +1461,10 @@ export function groupRowsByRda(rows: RdaTrackingRow[]): RdaTrackingGroup[] {
       isHighWaitingPo,
       itemCount: items.length,
       items,
+      purchaseSite: firstNonEmpty((i) => i.purchaseSite || ''),
+      ...(totalValueMzn !== null ? { totalValueMzn } : {}),
+      ...(totalValueEur !== null ? { totalValueEur } : {}),
+      ...(groupMaterials && groupMaterials.length > 0 ? { materialItems: groupMaterials } : {}),
     });
   }
 
@@ -1377,3 +1692,210 @@ export async function writeTrackingUpdateToSheet(params: {
     syncNote,
   };
 }
+
+/**
+ * Writes PO fields (PO Nº Col D, PO DATE Col E, SUPPLIER APROV Col I, PREV ENTREGA Col J)
+ * directly to the 'RASTREIO RDA' tab for a given RDA number.
+ * Never overwrites with empty fields and never touches calculated columns G or N.
+ */
+export async function writeTrackingPoUpdateToSheet(params: {
+  rdaNo: string;
+  poNo?: string;
+  poDate?: string;
+  supplierAprov?: string;
+  prevEntrega?: string;
+  actorName: string;
+}): Promise<{
+  success: boolean;
+  sheetSynced: boolean;
+  updatedCount: number;
+  syncNote: string;
+  error?: string;
+}> {
+  const cleanRda = String(params.rdaNo || '').trim().toUpperCase();
+  if (!cleanRda) {
+    return {
+      success: false,
+      sheetSynced: false,
+      updatedCount: 0,
+      syncNote: '',
+      error: 'Nº RDA em falta para atualizar RASTREIO RDA.',
+    };
+  }
+
+  const poNo = String(params.poNo || '').trim();
+  const poDate = params.poDate ? formatSheetDateDisplay(params.poDate) : '';
+  const supplierAprov = String(params.supplierAprov || '').trim();
+  const prevEntrega = params.prevEntrega ? formatSheetDateDisplay(params.prevEntrega) : '';
+
+  if (!poNo && !poDate && !supplierAprov && !prevEntrega) {
+    return {
+      success: true,
+      sheetSynced: false,
+      updatedCount: 0,
+      syncNote: 'Sem campos de PO preenchidos para atualizar no RASTREIO RDA.',
+    };
+  }
+
+  // 1. Service Account direct write on columns D, E, I, J
+  const sa = getServiceAccountConfig();
+  if (sa) {
+    try {
+      const fetched = await fetchAllTrackingRows(true);
+      const matchingRows = fetched.rows.filter(
+        (r) => String(r.rdaNo || '').trim().toUpperCase() === cleanRda
+      );
+      if (matchingRows.length === 0) {
+        return {
+          success: true,
+          sheetSynced: false,
+          updatedCount: 0,
+          syncNote: `RDA ${cleanRda} não consta na aba "${sa.sheetName}" (sem linhas para atualizar).`,
+        };
+      }
+
+      const accessToken = await getServiceAccountAccessToken(sa.creds);
+      const dataRanges: Array<{ range: string; values: string[][] }> = [];
+      const escapedSheet = `'${sa.sheetName.replace(/'/g, "''")}'`;
+
+      for (const row of matchingRows) {
+        const r = row.rowNumber;
+        if (!r || r < 2) continue;
+        if (poNo) dataRanges.push({ range: `${escapedSheet}!D${r}`, values: [[poNo]] });
+        if (poDate) dataRanges.push({ range: `${escapedSheet}!E${r}`, values: [[poDate]] });
+        if (supplierAprov) dataRanges.push({ range: `${escapedSheet}!I${r}`, values: [[supplierAprov]] });
+        if (prevEntrega) dataRanges.push({ range: `${escapedSheet}!J${r}`, values: [[prevEntrega]] });
+      }
+
+      if (dataRanges.length > 0) {
+        const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sa.spreadsheetId)}/values:batchUpdate`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            valueInputOption: 'USER_ENTERED',
+            data: dataRanges,
+          }),
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`Google Sheets API recusou atualização de PO no rastreio (HTTP ${res.status}): ${text.slice(0, 160)}`);
+        }
+      }
+      invalidateTrackingSheetCache();
+      return {
+        success: true,
+        sheetSynced: true,
+        updatedCount: matchingRows.length,
+        syncNote: `RASTREIO RDA (${cleanRda}) atualizado via Conta de Serviço (${matchingRows.length} linha(s)).`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        sheetSynced: false,
+        updatedCount: 0,
+        syncNote: '',
+        error: err?.message || 'Erro ao gravar dados da PO no RASTREIO RDA via Conta de Serviço.',
+      };
+    }
+  }
+
+  // 2. Apps Script updateRastreioRDA (Code.gs v3.2 supports Col D, E, I, J)
+  const { url, sheetName } = resolveTrackingWebAppUrl();
+  if (!url) {
+    return {
+      success: true,
+      sheetSynced: false,
+      updatedCount: 0,
+      syncNote: 'URL do Google Apps Script de Pemba não configurada para RASTREIO RDA.',
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    const updatesObj: Record<string, string> = {};
+    if (poNo) {
+      updatesObj.poNo = poNo;
+      updatesObj['PO Nº'] = poNo;
+    }
+    if (poDate) {
+      updatesObj.poDate = poDate;
+      updatesObj['PO DATE'] = poDate;
+    }
+    if (supplierAprov) {
+      updatesObj.supplierAprov = supplierAprov;
+      updatesObj['SUPPLIER APROV'] = supplierAprov;
+    }
+    if (prevEntrega) {
+      updatesObj.prevEntrega = prevEntrega;
+      updatesObj['PREV ENTREGA'] = prevEntrega;
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'updateRastreioRDA',
+        sheetName,
+        nRda: cleanRda,
+        rdaNo: cleanRda,
+        applyToAll: true,
+        applyToAllItems: true,
+        updatedBy: params.actorName,
+        updates: updatesObj,
+        data: {
+          sheetName,
+          nRda: cleanRda,
+          rdaNo: cleanRda,
+          applyToAll: true,
+          applyToAllItems: true,
+          updatedBy: params.actorName,
+          updates: updatesObj,
+        },
+      }),
+    });
+    clearTimeout(timer);
+
+    const rawText = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(rawText);
+    } catch {}
+
+    invalidateTrackingSheetCache();
+
+    if (json && json.success) {
+      const updatedCount = Number(json.updatedCount || json.count || 0);
+      return {
+        success: true,
+        sheetSynced: true,
+        updatedCount,
+        syncNote: `RASTREIO RDA (${cleanRda}) sincronizado no Google Sheets (${updatedCount} linha(s)).`,
+      };
+    }
+
+    const errMsg = String(json?.error || `HTTP ${res.status}`);
+    return {
+      success: false,
+      sheetSynced: false,
+      updatedCount: 0,
+      syncNote: `RASTREIO RDA (${cleanRda}): ${errMsg} (verifique se o Code.gs v3.2 está publicado).`,
+      error: errMsg,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      sheetSynced: false,
+      updatedCount: 0,
+      syncNote: `RASTREIO RDA (${cleanRda}): falha de rede ao sincronizar.`,
+      error: err?.message || 'Erro de rede ao atualizar RASTREIO RDA.',
+    };
+  }
+}
+

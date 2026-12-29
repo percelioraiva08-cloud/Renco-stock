@@ -32,6 +32,7 @@ import {
   PanelLeftOpen,
   Radar,
   UserCog,
+  FileCheck2,
 } from 'lucide-react';
 import { ActiveTab, UserRole, AppUser } from '../types';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -605,6 +606,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     )}
                   </button>
                 )}
+
+                <button
+                  ref={setItemRef('po')}
+                  id="nav-po"
+                  onClick={() => handleNavClick('po')}
+                  onMouseEnter={(e) => showCollapsedTooltip(e, t('nav.po'))}
+                  onMouseLeave={hideCollapsedTooltip}
+                  onFocus={(e) => showCollapsedTooltip(e, t('nav.po'))}
+                  onBlur={hideCollapsedTooltip}
+                  className={navBtnClass('po')}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <FileCheck2 className={`w-[22px] h-[22px] shrink-0 ${activeTab === 'po' ? '' : 'text-indigo-500 dark:text-indigo-400'}`} />
+                    {!isCompact && <span className="truncate">{t('nav.po')}</span>}
+                  </div>
+                  {!isCompact && (
+                    <span
+                      className={`px-1.5 py-0.5 text-[9px] font-black uppercase rounded border shrink-0 ${
+                        activeTab === 'po'
+                          ? 'bg-slate-950/15 text-slate-950 border-slate-950/20'
+                          : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border-indigo-500/30'
+                      }`}
+                    >
+                      PDF
+                    </span>
+                  )}
+                </button>
 
                 <button
                   ref={setItemRef('create-rda')}

@@ -1,0 +1,56 @@
+[
+  {
+    "userId": "usr-admin-alias",
+    "userUsername": "admin",
+    "userName": "Percélio Raiva",
+    "userRole": "ADMIN",
+    "action": "Exportação Excel PO PO-2026-0091",
+    "actionType": "RDA",
+    "details": "Extração PDF para Excel (PO-2026-0091.xlsx, 1 item(s))",
+    "timestamp": "2026-12-29T13:37:54.474+02:00",
+    "id": "log-1798544274534-v8zih",
+    "serverTime": "2026-12-29T13:37:54.534+02:00",
+    "origin": "online"
+  },
+  {
+    "userId": "usr-admin-alias",
+    "userUsername": "admin",
+    "userName": "Percélio Raiva",
+    "userRole": "ADMIN",
+    "action": "Exportação Excel PO PO-2026-0091",
+    "actionType": "RDA",
+    "details": "Extração PDF para Excel (PO-2026-0091.xlsx, 2 item(s))",
+    "timestamp": "2026-12-29T13:36:03.849+02:00",
+    "id": "log-1798544163912-y4z8c",
+    "serverTime": "2026-12-29T13:36:03.912+02:00",
+    "origin": "online"
+  },
+  {
+    "id": "log-1798542093323-meq9q",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userUsername": "praiva",
+    "userRole": "ADMIN",
+    "action": "Início de Sessão",
+    "actionType": "LOGIN",
+    "details": "Utilizador Percélio Raiva (Administrador) (praiva) autenticou-se com sucesso com permissão ADMIN.",
+    "warehouse": "PEMBA",
+    "origin": "online",
+    "timestamp": "2026-12-29T13:01:33.323+02:00",
+    "serverTime": "2026-12-29T13:01:40.689+02:00"
+  },
+  {
+    "id": "log-1798528427364-q26po",
+    "userId": "usr-admin-master",
+    "userName": "Percélio Raiva (Administrador)",
+    "userUsername": "praiva",
+    "userRole": "ADMIN",
+    "action": "Início de Sessão",
+    "actionType": "LOGIN",
+    "details": "Utilizador Percélio Raiva (Administrador) (praiva) autenticou-se com sucesso com permissão ADMIN.",
+    "warehouse": "PEMBA",
+    "origin": "online",
+    "timestamp": "2026-12-29T09:13:47.364+02:00",
+    "serverTime": "2026-12-29T09:13:47.574+02:00"
+  }
+]

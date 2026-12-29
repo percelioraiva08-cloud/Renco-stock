@@ -409,6 +409,7 @@ export type ActiveTab =
   | 'rda'
   | 'rda-tracking'
   | 'rda-tracking-admin'
+  | 'po'
   | 'create-rda'
   | 'equipamentos'
   | 'requisitantes'

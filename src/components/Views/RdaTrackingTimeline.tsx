@@ -1,37 +1,139 @@
 import React, { useMemo } from 'react';
-import {
-  Check,
-  CheckCircle2,
-  Clock,
-  FileText,
-  MapPin,
-  Minus,
-  Truck,
-  XCircle,
-} from 'lucide-react';
 import { RdaTrackingGroup, RdaTrackingRow } from '../../types/rdaTracking';
-import { useLanguage, getActiveTranslation } from '../../i18n/LanguageContext';
+import { useLanguage } from '../../i18n/LanguageContext';
 
 interface RdaTrackingTimelineProps {
   group: RdaTrackingGroup;
   item: RdaTrackingRow;
 }
 
-type StepStatus = 'COMPLETED' | 'CURRENT' | 'SKIPPED' | 'PENDING' | 'READY' | 'CANCELLED';
-type StepZone = 'ORIGIN' | 'TRANSIT' | 'DESTINATION';
+export type TrackingState =
+  | 'AWAITING_PO'
+  | 'IN_PROGRESS'
+  | 'DELIVERED_UNCONFIRMED'
+  | 'RECEIVED'
+  | 'OVERDUE'
+  | 'CANCELLED';
 
-interface TimelineStep {
-  id: 'ORIGIN' | 'ITALY' | 'MAPUTO' | 'PEMBA' | 'RECEIVED';
-  zone: StepZone;
-  zoneLabel: string;
-  title: string;
-  status: StepStatus;
-  statusText: string;
-  dateStr: string;
-  detail: string;
-  daysSince?: number | null;
-  accent: 'slate' | 'amber' | 'indigo' | 'sky' | 'emerald' | 'rose';
-  legDaysFromPrev?: number | null;
+interface ParsedDate {
+  ms: number;
+  formatted: string;
+}
+
+export const EMPTY_PLACEHOLDER = '—';
+
+export function cleanTrackingText(val?: string | number | null): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  if (!s) return '';
+  const upper = s.toUpperCase();
+  if (
+    s === '-' ||
+    s === '—' ||
+    s === '--' ||
+    upper === 'N/A' ||
+    upper === '#N/A' ||
+    upper === '#REF!' ||
+    upper === '#VALUE!' ||
+    upper === '#DIV/0!'
+  ) {
+    return '';
+  }
+  return s;
+}
+
+export function isSerProvStatus(status?: string | null): boolean {
+  const normalized = String(status || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+  return (
+    normalized === 'SER.PROV' ||
+    normalized === 'SER.PROV.' ||
+    normalized === 'SERV.PROV' ||
+    normalized === 'SERV.PROV.' ||
+    normalized === 'SERPROV'
+  );
+}
+
+export function resolveRdaDestination(
+  rdaNo?: string | null,
+  warehouseId?: string | null
+): string {
+  const code = String(rdaNo || '').trim().toUpperCase();
+  if (code) {
+    if (/^PB(?:\b|[\d\-_\/\s])/.test(code) || code === 'PB' || code.includes('PB')) {
+      return 'W.H Pemba';
+    }
+    if (/^AF(?:\b|[\d\-_\/\s])/.test(code) || code === 'AF') {
+      return 'W.H Afungi';
+    }
+    if (/^MP(?:\b|[\d\-_\/\s])/.test(code) || code === 'MP') {
+      return 'W.H Maputo';
+    }
+  }
+  const wh = String(warehouseId || '').trim().toUpperCase();
+  if (wh === 'AFUNGI') return 'W.H Afungi';
+  if (wh === 'MAPUTO') return 'W.H Maputo';
+  return 'W.H Pemba';
+}
+
+export function parseTrackingDate(val?: string | null): ParsedDate | null {
+  const s = cleanTrackingText(val);
+  if (!s) return null;
+
+  let day: number | null = null;
+  let month: number | null = null;
+  let year: number | null = null;
+
+  const dmy = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})(?:\s.*)?$/);
+  if (dmy) {
+    day = Number(dmy[1]);
+    month = Number(dmy[2]);
+    year = Number(dmy[3]);
+    if (year < 100) year += 2000;
+  } else {
+    const ymd = s.match(/^(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})(?:[T\s].*)?$/);
+    if (ymd) {
+      year = Number(ymd[1]);
+      month = Number(ymd[2]);
+      day = Number(ymd[3]);
+    }
+  }
+
+  if (day === null || month === null || year === null) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const date = new Date(year, month - 1, day);
+  if (
+    isNaN(date.getTime()) ||
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+
+  const dd = String(day).padStart(2, '0');
+  const mm = String(month).padStart(2, '0');
+  const yyyy = String(year).padStart(4, '0');
+
+  return {
+    ms: date.getTime(),
+    formatted: `${dd}/${mm}/${yyyy}`,
+  };
+}
+
+export function formatDateDDMMYYYY(val?: string | null): string {
+  const cleaned = cleanTrackingText(val);
+  if (!cleaned) return EMPTY_PLACEHOLDER;
+  const parsed = parseTrackingDate(cleaned);
+  return parsed ? parsed.formatted : cleaned;
+}
+
+export function formatDisplayText(val?: string | number | null): string {
+  const cleaned = cleanTrackingText(val);
+  return cleaned || EMPTY_PLACEHOLDER;
 }
 
 function isReceivedStatus(status: string): boolean {
@@ -49,668 +151,369 @@ function isCancelledStatus(status: string): boolean {
   return s === 'CANCELED' || s === 'CANCELLED' || s === 'CANCELADO' || s === 'CANCELADA';
 }
 
-function parseDateMs(val: string): number | null {
-  if (!val) return null;
-  const s = String(val).trim();
-  const dm = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
-  if (dm) {
-    let year = Number(dm[3]);
-    if (year < 100) year += 2000;
-    const d = new Date(year, Number(dm[2]) - 1, Number(dm[1]));
-    return isNaN(d.getTime()) ? null : d.getTime();
+export function computeRdaTrackingStatus(
+  params: {
+    status?: string | null;
+    poNo?: string | null;
+    poDate?: string | null;
+    prevEntrega?: string | null;
+    entradaPemba?: string | null;
+    prevVencida?: number | null;
+  },
+  t: (key: string, vars?: Record<string, string | number>) => string
+): {
+  state: TrackingState;
+  label: string;
+  toneClass: string;
+  receiptConfirmation: string;
+} {
+  const now = new Date();
+  const todayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+  const effectiveStatus = cleanTrackingText(params.status);
+  const poNo = cleanTrackingText(params.poNo);
+  const poDateRaw = cleanTrackingText(params.poDate);
+  const prevEntregaRaw = cleanTrackingText(params.prevEntrega);
+  const pembaEntryRaw = cleanTrackingText(params.entradaPemba);
+
+  const isCancelled = isCancelledStatus(effectiveStatus);
+  const isReceived = isReceivedStatus(effectiveStatus);
+  const hasArrivedPemba = Boolean(pembaEntryRaw);
+  const hasPo = Boolean(poNo || poDateRaw);
+
+  const prevEntregaParsed = parseTrackingDate(prevEntregaRaw);
+  const isOverdue =
+    !isCancelled &&
+    !isReceived &&
+    !hasArrivedPemba &&
+    ((prevEntregaParsed !== null && prevEntregaParsed.ms < todayMs) ||
+      (prevEntregaParsed === null && Number(params.prevVencida || 0) > 0));
+
+  let state: TrackingState;
+  if (isCancelled) {
+    state = 'CANCELLED';
+  } else if (isReceived) {
+    state = 'RECEIVED';
+  } else if (hasArrivedPemba) {
+    state = 'DELIVERED_UNCONFIRMED';
+  } else if (isOverdue) {
+    state = 'OVERDUE';
+  } else if (!hasPo) {
+    state = 'AWAITING_PO';
+  } else {
+    state = 'IN_PROGRESS';
   }
-  const ym = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
-  if (ym) {
-    const d = new Date(Number(ym[1]), Number(ym[2]) - 1, Number(ym[3]));
-    return isNaN(d.getTime()) ? null : d.getTime();
+
+  const statusLabelMap: Record<TrackingState, string> = {
+    AWAITING_PO: t('rdaTracking.statusAwaitingPo'),
+    IN_PROGRESS: t('rdaTracking.statusInProgress'),
+    DELIVERED_UNCONFIRMED: t('rdaTracking.statusDeliveredUnconfirmed'),
+    RECEIVED: t('rdaTracking.statusReceived'),
+    OVERDUE: t('rdaTracking.statusOverdue'),
+    CANCELLED: t('rdaTracking.statusCancelled'),
+  };
+
+  const statusToneMap: Record<TrackingState, string> = {
+    AWAITING_PO: 'text-amber-700 dark:text-amber-400',
+    IN_PROGRESS: 'text-sky-700 dark:text-sky-400',
+    DELIVERED_UNCONFIRMED: 'text-teal-700 dark:text-teal-400',
+    RECEIVED: 'text-emerald-700 dark:text-emerald-400',
+    OVERDUE: 'text-red-700 dark:text-red-400',
+    CANCELLED: 'text-slate-500 dark:text-slate-400',
+  };
+
+  let receiptConfirmation: string;
+  if (state === 'RECEIVED') {
+    receiptConfirmation = t('rdaTracking.receiptConfirmed');
+  } else if (state === 'DELIVERED_UNCONFIRMED') {
+    receiptConfirmation = t('rdaTracking.receiptPendingConfirmation');
+  } else if (state === 'CANCELLED') {
+    receiptConfirmation = EMPTY_PLACEHOLDER;
+  } else {
+    receiptConfirmation = t('rdaTracking.receiptAwaitingArrival');
   }
-  return null;
+
+  return {
+    state,
+    label: statusLabelMap[state],
+    toneClass: statusToneMap[state],
+    receiptConfirmation,
+  };
 }
 
-function diffDays(startMs: number | null, endMs: number | null): number | null {
-  if (startMs === null || endMs === null) return null;
-  const days = Math.floor((endMs - startMs) / 86400000);
-  return days >= 0 && days <= 1825 ? days : null;
+interface FieldRow {
+  label: string;
+  value: string;
+  mono?: boolean;
+  toneClass?: string;
 }
 
-function formatDaysAgo(days: number | null | undefined): string {
-  if (days === null || days === undefined) return '';
-  if (days === 0) return getActiveTranslation('rdaTracking.todayLower');
-  if (days === 1) return getActiveTranslation('rdaTracking.oneDayAgo');
-  return getActiveTranslation('rdaTracking.daysAgo', { count: days });
+const FieldList: React.FC<{ rows: FieldRow[] }> = ({ rows }) => (
+  <dl className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
+    {rows.map((row) => (
+      <div
+        key={row.label}
+        className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] items-baseline gap-x-3"
+      >
+        <dt className="text-slate-500 dark:text-slate-400 whitespace-nowrap">
+          {row.label}:
+        </dt>
+        <dd
+          title={row.value !== EMPTY_PLACEHOLDER ? row.value : undefined}
+          className={`text-right break-words min-w-0 ${
+            row.mono ? 'font-mono tabular-nums' : ''
+          } ${
+            row.toneClass
+              ? `font-semibold ${row.toneClass}`
+              : row.value === EMPTY_PLACEHOLDER
+                ? 'text-slate-400 dark:text-slate-500 font-normal'
+                : 'text-slate-900 dark:text-slate-100 font-medium'
+          }`}
+        >
+          {row.value}
+        </dd>
+      </div>
+    ))}
+  </dl>
+);
+
+export function formatRdaCurrencyValue(mzn?: number | null, eur?: number | null): string {
+  const parts: string[] = [];
+  const fmt = (n: number) =>
+    n.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (typeof mzn === 'number' && Number.isFinite(mzn) && mzn > 0) {
+    parts.push(`${fmt(mzn)} MZN`);
+  }
+  if (typeof eur === 'number' && Number.isFinite(eur) && eur > 0) {
+    parts.push(`${fmt(eur)} EUR`);
+  }
+  return parts.length > 0 ? parts.join(' / ') : EMPTY_PLACEHOLDER;
 }
 
 export const RdaTrackingTimeline: React.FC<RdaTrackingTimelineProps> = ({ group, item }) => {
   const { t } = useLanguage();
+
   const model = useMemo(() => {
-    const now = new Date();
-    const todayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const purchaseSite = cleanTrackingText(item.purchaseSite) || cleanTrackingText(group.purchaseSite);
+    const supplier = cleanTrackingText(item.supplierAprov) || cleanTrackingText(group.supplierAprov);
+    const rdaNo = cleanTrackingText(item.rdaNo) || cleanTrackingText(group.rdaNo);
+    const rdaDateRaw = cleanTrackingText(item.rdaDate) || cleanTrackingText(group.rdaDate);
+    const requestor = cleanTrackingText(item.requestor) || cleanTrackingText(group.requestor);
+    const project = cleanTrackingText(item.project) || cleanTrackingText(group.project);
+    const poNo = cleanTrackingText(item.poNo) || cleanTrackingText(group.poNo);
+    const poDateRaw = cleanTrackingText(item.poDate) || cleanTrackingText(group.poDate);
 
-    const effectiveStatus = item.status || group.status || '';
-    const isReceived = isReceivedStatus(effectiveStatus);
-    const isCancelled = isCancelledStatus(effectiveStatus);
+    const prevEntregaRaw = cleanTrackingText(item.prevEntrega) || cleanTrackingText(group.prevEntrega);
+    const pembaEntryRaw = cleanTrackingText(item.entradaPemba);
+    const effectiveStatus = cleanTrackingText(item.status) || cleanTrackingText(group.status);
 
-    const rdaDate = item.rdaDate || group.rdaDate || '';
-    const poNo = item.poNo || group.poNo || '';
-    const poDate = item.poDate || group.poDate || '';
-    const supplier = item.supplierAprov || group.supplierAprov || '';
+    const destinationTitle = resolveRdaDestination(rdaNo, item.warehouseId);
 
-    const italyDate = item.entradaItaly || '';
-    const maputoDate = item.entradaMaputo || '';
-    const pembaDate = item.entradaPemba || '';
-
-    const rdaMs = parseDateMs(rdaDate);
-    const poMs = parseDateMs(poDate);
-    const italyMs = parseDateMs(italyDate);
-    const maputoMs = parseDateMs(maputoDate);
-    const pembaMs = parseDateMs(pembaDate);
-
-    // Determine latest chronological physical checkpoint
-    const hubCandidates: Array<{
-      hub: 'ITALY' | 'MAPUTO' | 'PEMBA';
-      ms: number;
-      dateStr: string;
-      priority: number;
-    }> = [];
-    if (pembaMs !== null) {
-      hubCandidates.push({ hub: 'PEMBA', ms: pembaMs, dateStr: pembaDate, priority: 3 });
-    }
-    if (maputoMs !== null) {
-      hubCandidates.push({ hub: 'MAPUTO', ms: maputoMs, dateStr: maputoDate, priority: 2 });
-    }
-    if (italyMs !== null) {
-      hubCandidates.push({ hub: 'ITALY', ms: italyMs, dateStr: italyDate, priority: 1 });
-    }
-    hubCandidates.sort((a, b) => (b.ms !== a.ms ? b.ms - a.ms : b.priority - a.priority));
-    const latestHub = hubCandidates[0]?.hub ?? null;
-
-    const hasPo = Boolean(poNo || poDate);
-    const hasReachedPemba = Boolean(pembaDate) || isReceived;
-    const hasReachedMaputoOrBeyond = Boolean(maputoDate) || hasReachedPemba;
-    const hasReachedAnyTransit = Boolean(italyDate) || hasReachedMaputoOrBeyond;
-
-    // 1. ORIGIN STEP
-    let originStatus: StepStatus;
-    let originStatusText: string;
-    if (isCancelled && !hasReachedAnyTransit) {
-      originStatus = 'CANCELLED';
-      originStatusText = t('rdaTracking.cancelledFem');
-    } else if (hasReachedAnyTransit) {
-      originStatus = 'COMPLETED';
-      originStatusText = hasPo ? t('rdaTracking.poIssued') : t('rdaTracking.dispatched');
-    } else if (hasPo) {
-      originStatus = 'CURRENT';
-      originStatusText = t('rdaTracking.initialTransit');
-    } else {
-      originStatus = 'CURRENT';
-      originStatusText = t('rdaTracking.waitingPo');
-    }
-
-    const originDate = poDate || rdaDate;
-    const originDetail = poNo
-      ? `PO ${poNo}${supplier ? ` · ${supplier}` : ''}`
-      : supplier || t('rdaTracking.noPoIssued');
-    const originDays =
-      originStatus === 'CURRENT'
-        ? diffDays(poMs ?? rdaMs, todayMs)
-        : null;
-
-    // 2. W.H ITALY (TRANSIT POINT 1)
-    let italyStatus: StepStatus;
-    let italyStatusText: string;
-    if (italyDate) {
-      if (!isReceived && !isCancelled && latestHub === 'ITALY') {
-        italyStatus = 'CURRENT';
-        italyStatusText = t('rdaTracking.currentLocationShort');
-      } else {
-        italyStatus = 'COMPLETED';
-        italyStatusText = t('rdaTracking.transitCompleted');
-      }
-    } else if (hasReachedMaputoOrBeyond) {
-      italyStatus = 'SKIPPED';
-      italyStatusText = t('rdaTracking.directRoute');
-    } else {
-      italyStatus = 'PENDING';
-      italyStatusText = t('rdaTracking.waiting');
-    }
-
-    // 3. W.H MAPUTO (TRANSIT POINT 2)
-    let maputoStatus: StepStatus;
-    let maputoStatusText: string;
-    if (maputoDate) {
-      if (!isReceived && !isCancelled && latestHub === 'MAPUTO') {
-        maputoStatus = 'CURRENT';
-        maputoStatusText = t('rdaTracking.currentLocationShort');
-      } else {
-        maputoStatus = 'COMPLETED';
-        maputoStatusText = t('rdaTracking.transitCompleted');
-      }
-    } else if (hasReachedPemba) {
-      maputoStatus = 'SKIPPED';
-      maputoStatusText = t('rdaTracking.directRoute');
-    } else {
-      maputoStatus = 'PENDING';
-      maputoStatusText = t('rdaTracking.waiting');
-    }
-
-    // 4. W.H PEMBA (FINAL DESTINATION ARRIVAL)
-    let pembaStatus: StepStatus;
-    let pembaStatusText: string;
-    if (pembaDate) {
-      if (!isReceived && !isCancelled) {
-        pembaStatus = 'CURRENT';
-        pembaStatusText = t('rdaTracking.arrivedToClose');
-      } else {
-        pembaStatus = 'COMPLETED';
-        pembaStatusText = t('rdaTracking.entryRecorded');
-      }
-    } else if (isReceived) {
-      pembaStatus = 'COMPLETED';
-      pembaStatusText = t('rdaTracking.destinationReached');
-    } else {
-      pembaStatus = 'PENDING';
-      pembaStatusText = t('rdaTracking.awaitingArrival');
-    }
-
-    // 5. FINAL CLOSURE (RECEBIDO NO DESTINO FINAL)
-    let receivedStatus: StepStatus;
-    let receivedStatusText: string;
-    if (isCancelled) {
-      receivedStatus = 'CANCELLED';
-      receivedStatusText = t('rdaTracking.cancelledFem');
-    } else if (isReceived) {
-      receivedStatus = 'COMPLETED';
-      receivedStatusText = t('rdaTracking.closedReceivedShort');
-    } else if (pembaDate) {
-      receivedStatus = 'READY';
-      receivedStatusText = t('rdaTracking.readyToClose');
-    } else {
-      receivedStatus = 'PENDING';
-      receivedStatusText = t('rdaTracking.openStatus');
-    }
-
-    // Real transit leg durations (days between consecutive known dates)
-    const originAnchorMs = poMs ?? rdaMs;
-    const legToItaly = italyMs !== null ? diffDays(originAnchorMs, italyMs) : null;
-    const legToMaputo =
-      maputoMs !== null ? diffDays(italyMs ?? originAnchorMs, maputoMs) : null;
-    const legToPemba =
-      pembaMs !== null ? diffDays(maputoMs ?? italyMs ?? originAnchorMs, pembaMs) : null;
-
-    const steps: TimelineStep[] = [
+    const computed = computeRdaTrackingStatus(
       {
-        id: 'ORIGIN',
-        zone: 'ORIGIN',
-        zoneLabel: t('rdaTracking.origin'),
-        title: t('table.rdaPo'),
-        status: originStatus,
-        statusText: originStatusText,
-        dateStr: originDate || '—',
-        detail: originDetail,
-        daysSince: originDays,
-        accent: originStatus === 'CANCELLED' ? 'rose' : 'amber',
+        status: effectiveStatus,
+        poNo,
+        poDate: poDateRaw,
+        prevEntrega: prevEntregaRaw,
+        entradaPemba: pembaEntryRaw,
+        prevVencida: item.prevVencida,
+      },
+      t
+    );
+
+    const rdaValueMzn =
+      (typeof item.totalPriceMzn === 'number' && item.totalPriceMzn > 0
+        ? item.totalPriceMzn
+        : group.totalValueMzn) || 0;
+    const rdaValueEur =
+      (typeof item.totalPriceEur === 'number' && item.totalPriceEur > 0
+        ? item.totalPriceEur
+        : group.totalValueEur) || 0;
+    const formattedRdaValue = formatRdaCurrencyValue(rdaValueMzn, rdaValueEur);
+
+    const originRows: FieldRow[] = [
+      {
+        label: t('inv.supplier'),
+        value: formatDisplayText(supplier),
       },
       {
-        id: 'ITALY',
-        zone: 'TRANSIT',
-        zoneLabel: t('rdaTracking.transitPointTitle'),
-        title: 'W.H Italy',
-        status: italyStatus,
-        statusText: italyStatusText,
-        dateStr: italyDate || (italyStatus === 'SKIPPED' ? t('rdaTracking.noPassage') : '—'),
-        detail:
-          italyStatus === 'CURRENT'
-            ? t('rdaTracking.inTransitSince', { ago: formatDaysAgo(diffDays(italyMs, todayMs)) })
-            : italyStatus === 'SKIPPED'
-              ? t('rdaTracking.skippedItaly')
-              : italyDate
-                ? t('rdaTracking.transitCheckpointEn')
-                : t('rdaTracking.noEntryYet'),
-        daysSince: italyStatus === 'CURRENT' ? diffDays(italyMs, todayMs) : null,
-        accent: 'indigo',
-        legDaysFromPrev: legToItaly,
+        label: t('rdaTracking.rdaNumber'),
+        value: formatDisplayText(rdaNo),
+        mono: true,
       },
       {
-        id: 'MAPUTO',
-        zone: 'TRANSIT',
-        zoneLabel: t('rdaTracking.transitPointTitle'),
-        title: 'W.H Maputo',
-        status: maputoStatus,
-        statusText: maputoStatusText,
-        dateStr: maputoDate || (maputoStatus === 'SKIPPED' ? t('rdaTracking.noPassage') : '—'),
-        detail:
-          maputoStatus === 'CURRENT'
-            ? t('rdaTracking.inTransitSince', { ago: formatDaysAgo(diffDays(maputoMs, todayMs)) })
-            : maputoStatus === 'SKIPPED'
-              ? t('rdaTracking.directShipmentPemba')
-              : maputoDate
-                ? t('rdaTracking.transitCheckpointEn')
-                : t('rdaTracking.noEntryYet'),
-        daysSince: maputoStatus === 'CURRENT' ? diffDays(maputoMs, todayMs) : null,
-        accent: 'sky',
-        legDaysFromPrev: legToMaputo,
+        label: t('rdaTracking.rdaDateLabel'),
+        value: formatDateDDMMYYYY(rdaDateRaw),
+        mono: true,
       },
       {
-        id: 'PEMBA',
-        zone: 'DESTINATION',
-        zoneLabel: t('rdaTracking.finalDestTitle'),
-        title: 'W.H Pemba',
-        status: pembaStatus,
-        statusText: pembaStatusText,
-        dateStr: pembaDate || (isReceived ? t('rdaTracking.confirmed') : '—'),
-        detail:
-          pembaStatus === 'CURRENT'
-            ? t('rdaTracking.arrivedSince', { ago: formatDaysAgo(diffDays(pembaMs, todayMs)) })
-            : pembaDate
-              ? t('rdaTracking.finalDestPembaShort')
-              : t('rdaTracking.awaitingFinalEntry'),
-        daysSince: pembaStatus === 'CURRENT' ? diffDays(pembaMs, todayMs) : null,
-        accent: 'emerald',
-        legDaysFromPrev: legToPemba,
+        label: t('rdaTracking.requestorLabel'),
+        value: formatDisplayText(requestor),
       },
       {
-        id: 'RECEIVED',
-        zone: 'DESTINATION',
-        zoneLabel: t('rdaTracking.closureLabel'),
-        title: t('rdaTracking.received'),
-        status: receivedStatus,
-        statusText: receivedStatusText,
-        dateStr: isReceived ? pembaDate || t('rdaTracking.completedMasc') : effectiveStatus || t('rdaTracking.inProgress'),
-        detail: isReceived
-          ? t('dynamic.status.receivedFinal')
-          : pembaDate
-            ? t('rdaTracking.awaitingCloseReceived')
-            : t('rdaTracking.inTransitLower'),
-        accent: isCancelled ? 'rose' : 'emerald',
+        label: t('rdaTracking.projectLabel'),
+        value: formatDisplayText(project),
+      },
+      {
+        label: t('rdaTracking.poNumberLabel'),
+        value: formatDisplayText(poNo),
+        mono: true,
+      },
+      {
+        label: t('rdaTracking.poDateLabel'),
+        value: formatDateDDMMYYYY(poDateRaw),
+        mono: true,
+      },
+      {
+        label: t('rdaTracking.rdaValueLabel'),
+        value: formattedRdaValue,
+        mono: true,
       },
     ];
 
-    // Headline summary: instant answer to "Where is the material right now?"
-    let locationTitle: string;
-    let locationSubtitle: string;
-    let locationTone: 'emerald' | 'indigo' | 'sky' | 'amber' | 'rose';
-    let currentStepNumber = 1;
-
-    if (isCancelled) {
-      locationTitle = t('rdaTracking.rdaCancelledTitle');
-      locationSubtitle = t('rdaTracking.currentSheetStatus', { status: effectiveStatus || 'CANCELED' });
-      locationTone = 'rose';
-      currentStepNumber = 0;
-    } else if (isReceived) {
-      locationTitle = t('rdaTracking.receivedAtFinalPemba');
-      locationSubtitle = pembaDate
-        ? t('rdaTracking.processClosedArrival', { date: pembaDate })
-        : t('rdaTracking.processClosedFinal');
-      locationTone = 'emerald';
-      currentStepNumber = 5;
-    } else if (latestHub === 'PEMBA') {
-      const d = diffDays(pembaMs, todayMs);
-      locationTitle = t('rdaTracking.atFinalPembaToClose');
-      locationSubtitle = t('rdaTracking.arrivalReadyClose', { date: pembaDate, ago: d !== null ? ` (${formatDaysAgo(d)})` : '' });
-      locationTone = 'emerald';
-      currentStepNumber = 4;
-    } else if (latestHub === 'MAPUTO') {
-      const d = diffDays(maputoMs, todayMs);
-      locationTitle = t('rdaTracking.atTransitMaputo');
-      locationSubtitle = t('rdaTracking.entryNextPemba', { date: maputoDate, ago: d !== null ? ` (${formatDaysAgo(d)})` : '' });
-      locationTone = 'sky';
-      currentStepNumber = 3;
-    } else if (latestHub === 'ITALY') {
-      const d = diffDays(italyMs, todayMs);
-      locationTitle = t('rdaTracking.atTransitItaly');
-      locationSubtitle = t('rdaTracking.entryTransitMz', { date: italyDate, ago: d !== null ? ` (${formatDaysAgo(d)})` : '' });
-      locationTone = 'indigo';
-      currentStepNumber = 2;
-    } else if (hasPo) {
-      const d = diffDays(poMs ?? rdaMs, todayMs);
-      locationTitle = t('rdaTracking.atOriginPoIssued');
-      locationSubtitle = t('rdaTracking.poAwaitingFirstPoint', {
-        po: poNo || t('rdaTracking.recordedFem'),
-        datePart: poDate ? t('rdaTracking.onDatePart', { date: poDate }) : '',
-        ago: d !== null ? ` (${formatDaysAgo(d)})` : '',
-      });
-      locationTone = 'amber';
-      currentStepNumber = 1;
-    } else {
-      const d = diffDays(rdaMs, todayMs);
-      locationTitle = t('rdaTracking.atOriginAwaitingPo');
-      locationSubtitle = t('rdaTracking.noPoAssignedYet', {
-        datePart: rdaDate ? t('rdaTracking.issuedOnDate', { date: rdaDate }) : t('rdaTracking.rdaDateNotRecorded'),
-        ago: d !== null ? ` (${formatDaysAgo(d)})` : '',
-      });
-      locationTone = 'amber';
-      currentStepNumber = 1;
-    }
+    const destinationRows: FieldRow[] = [
+      {
+        label: t('rdaTracking.expectedDeliveryLabel'),
+        value: formatDateDDMMYYYY(prevEntregaRaw),
+        mono: true,
+      },
+      {
+        label: t('rdaTracking.pembaEntryLabel'),
+        value: formatDateDDMMYYYY(pembaEntryRaw),
+        mono: true,
+      },
+      {
+        label: t('rdaTracking.statusLabel'),
+        value: computed.label,
+        toneClass: computed.toneClass,
+      },
+      {
+        label: t('rdaTracking.receiptConfirmationLabel'),
+        value: computed.receiptConfirmation,
+      },
+    ];
 
     return {
-      steps,
-      locationTitle,
-      locationSubtitle,
-      locationTone,
-      currentStepNumber,
-      isReceived,
-      isCancelled,
+      originTitle: purchaseSite || t('rdaTracking.originNotSpecified'),
+      hasOrigin: Boolean(purchaseSite),
+      destinationTitle,
+      statusLabel: computed.label,
+      statusToneClass: computed.toneClass,
+      originRows,
+      destinationRows,
     };
   }, [group, item, t]);
 
-  const toneHeaderClasses: Record<
-    'emerald' | 'indigo' | 'sky' | 'amber' | 'rose',
-    { iconBg: string; titleText: string }
-  > = {
-    emerald: {
-      iconBg: 'bg-emerald-600 text-white',
-      titleText: 'text-emerald-800 dark:text-emerald-300',
-    },
-    indigo: {
-      iconBg: 'bg-indigo-600 text-white',
-      titleText: 'text-indigo-800 dark:text-indigo-300',
-    },
-    sky: {
-      iconBg: 'bg-sky-600 text-white',
-      titleText: 'text-sky-800 dark:text-sky-300',
-    },
-    amber: {
-      iconBg: 'bg-amber-500 text-slate-950',
-      titleText: 'text-amber-800 dark:text-amber-300',
-    },
-    rose: {
-      iconBg: 'bg-rose-600 text-white',
-      titleText: 'text-rose-800 dark:text-rose-300',
-    },
-  };
-
-  const getNodeVisual = (step: TimelineStep) => {
-    if (step.status === 'CANCELLED') {
-      return {
-        circle: 'bg-rose-600 text-white',
-        statusColor: 'text-rose-600 dark:text-rose-400',
-        titleColor: 'text-slate-900 dark:text-white',
-        icon: <XCircle className="w-4 h-4" />,
-      };
-    }
-    if (step.status === 'COMPLETED') {
-      return {
-        circle: 'bg-emerald-600 text-white',
-        statusColor: 'text-emerald-700 dark:text-emerald-400',
-        titleColor: 'text-slate-900 dark:text-white',
-        icon: <Check className="w-4 h-4 stroke-[2.5]" />,
-      };
-    }
-    if (step.status === 'CURRENT') {
-      const activeCircle =
-        step.accent === 'indigo'
-          ? 'bg-indigo-600 text-white ring-4 ring-indigo-500/25'
-          : step.accent === 'sky'
-            ? 'bg-sky-600 text-white ring-4 ring-sky-500/25'
-            : step.accent === 'emerald'
-              ? 'bg-emerald-600 text-white ring-4 ring-emerald-500/25'
-              : 'bg-amber-500 text-slate-950 ring-4 ring-amber-500/25';
-
-      const activeText =
-        step.accent === 'indigo'
-          ? 'text-indigo-700 dark:text-indigo-300'
-          : step.accent === 'sky'
-            ? 'text-sky-700 dark:text-sky-300'
-            : step.accent === 'emerald'
-              ? 'text-emerald-700 dark:text-emerald-300'
-              : 'text-amber-700 dark:text-amber-300';
-
-      const activeIcon =
-        step.id === 'ORIGIN' ? (
-          <FileText className="w-4 h-4" />
-        ) : step.id === 'PEMBA' ? (
-          <MapPin className="w-4 h-4" />
-        ) : (
-          <Truck className="w-4 h-4" />
-        );
-
-      return {
-        circle: activeCircle,
-        statusColor: activeText,
-        titleColor: 'text-slate-900 dark:text-white',
-        icon: activeIcon,
-      };
-    }
-    if (step.status === 'READY') {
-      return {
-        circle:
-          'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-2 border-emerald-500/60',
-        statusColor: 'text-emerald-700 dark:text-emerald-400',
-        titleColor: 'text-slate-900 dark:text-white',
-        icon: <CheckCircle2 className="w-4 h-4" />,
-      };
-    }
-    if (step.status === 'SKIPPED') {
-      return {
-        circle:
-          'bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 border border-dashed border-slate-300 dark:border-slate-700',
-        statusColor: 'text-slate-400 dark:text-slate-500',
-        titleColor: 'text-slate-500 dark:text-slate-400',
-        icon: <Minus className="w-3.5 h-3.5" />,
-      };
-    }
-    return {
-      circle:
-        'bg-white dark:bg-slate-900 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700',
-      statusColor: 'text-slate-400 dark:text-slate-500',
-      titleColor: 'text-slate-500 dark:text-slate-400',
-      icon: <Clock className="w-3.5 h-3.5" />,
-    };
-  };
-
-  const isConnectorTraversed = (leftStep: TimelineStep, rightStep: TimelineStep): boolean => {
-    if (leftStep.status === 'COMPLETED' || leftStep.status === 'SKIPPED') {
-      return (
-        rightStep.status === 'COMPLETED' ||
-        rightStep.status === 'CURRENT' ||
-        rightStep.status === 'SKIPPED' ||
-        rightStep.status === 'READY'
-      );
-    }
-    return false;
-  };
-
-  const headerTone = toneHeaderClasses[model.locationTone];
-
   return (
-    <section
-      aria-label={t('rdaTracking.timelineAriaLabel')}
-      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 overflow-hidden"
-    >
-      {/* Top Location Summary Header */}
-      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white/80 dark:bg-slate-900/70">
-        <div className="flex items-start sm:items-center gap-3 min-w-0">
-          <div
-            className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${headerTone.iconBg}`}
-          >
-            {model.isCancelled ? (
-              <XCircle className="w-4 h-4" />
-            ) : model.isReceived ? (
-              <CheckCircle2 className="w-4 h-4" />
-            ) : (
-              <MapPin className="w-4 h-4" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              {t('rdaTracking.materialCurrentLoc')}</div>
-            <div className={`text-sm font-bold leading-snug ${headerTone.titleText}`}>
-              {model.locationTitle}
-            </div>
-            <p className="text-[11.5px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
-              {model.locationSubtitle}
-            </p>
-          </div>
-        </div>
-
-        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 shrink-0 font-mono tabular-nums self-start sm:self-center">
-          <span>
-            {model.currentStepNumber > 0 ? `Etapa ${model.currentStepNumber}/5` : t('rdaTracking.closedFem')}
+    <section aria-label={t('rdaTracking.timelineAriaLabel')} className="space-y-3">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 pb-2.5 border-b border-slate-200 dark:border-slate-800">
+        <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+          {t('rdaTracking.trackingTitle')}
+        </h3>
+        <div className="flex items-center gap-2 text-xs">
+          <span className={`font-semibold ${model.statusToneClass}`}>
+            {model.statusLabel}
           </span>
-          <span aria-hidden="true">·</span>
-          <span>{t('rdaTracking.rowHash')}{item.rowNumber}</span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+            ·
+          </span>
+          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            {t('rdaTracking.rowHash')}
+            {item.rowNumber}
+          </span>
         </div>
       </div>
 
-      {/* DESKTOP HORIZONTAL TRACK (Origem -> Pontos de Trânsito -> Destino Final) */}
-      <div className="hidden sm:block px-5 pt-4 pb-5">
-        {/* 3 Macro Zone Headers aligned to the 5-column step grid */}
-        <div className="grid grid-cols-5 gap-2 mb-3 text-[11px] font-semibold">
-          <div className="col-span-1 text-amber-700 dark:text-amber-400 pb-1.5 border-b border-amber-500/30">
-            {t('rdaTracking.origin')}</div>
-          <div className="col-span-2 text-indigo-700 dark:text-indigo-300 pb-1.5 border-b border-indigo-500/30 text-center">
-            {t('rdaTracking.transitPoints')}</div>
-          <div className="col-span-2 text-emerald-700 dark:text-emerald-400 pb-1.5 border-b border-emerald-500/30 text-right">
-            {t('rdaTracking.finalDestPembaDot')}</div>
+      {/* Origin -> Final Destination Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-stretch gap-2.5 sm:gap-0">
+        {/* Card 1: Origin */}
+        <article className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col">
+          <div>
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              {t('rdaTracking.origin')}
+            </div>
+            <h4
+              className={`text-sm font-semibold mt-0.5 leading-snug break-words ${
+                model.hasOrigin
+                  ? 'text-slate-900 dark:text-slate-100'
+                  : 'text-slate-500 dark:text-slate-400 font-medium'
+              }`}
+            >
+              {model.originTitle}
+            </h4>
+          </div>
+          <FieldList rows={model.originRows} />
+        </article>
+
+        {/* Connector: Desktop Horizontal Arrow / Mobile Vertical Arrow */}
+        <div
+          aria-hidden="true"
+          className="flex items-center justify-center sm:px-3 py-0.5 sm:py-0 text-slate-400 dark:text-slate-500"
+        >
+          {/* Desktop horizontal line + arrow */}
+          <svg
+            className="hidden sm:block w-10 h-5 shrink-0"
+            viewBox="0 0 40 20"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <line
+              x1="2"
+              y1="10"
+              x2="35"
+              y2="10"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+            <path
+              d="M30 5L36 10L30 15"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+
+          {/* Mobile vertical line + arrow */}
+          <svg
+            className="block sm:hidden w-5 h-7 shrink-0"
+            viewBox="0 0 20 28"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <line
+              x1="10"
+              y1="2"
+              x2="10"
+              y2="23"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+            <path
+              d="M5 18L10 24L15 18"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </div>
 
-        {/* Connected 5-Stop Stepper */}
-        <div className="grid grid-cols-5 gap-1">
-          {model.steps.map((step, idx) => {
-            const visual = getNodeVisual(step);
-            const prevStep = idx > 0 ? model.steps[idx - 1] : null;
-            const nextStep = idx < model.steps.length - 1 ? model.steps[idx + 1] : null;
-            const leftTraversed = prevStep ? isConnectorTraversed(prevStep, step) : false;
-            const rightTraversed = nextStep ? isConnectorTraversed(step, nextStep) : false;
-            const leftBypassed =
-              prevStep && (prevStep.status === 'SKIPPED' || step.status === 'SKIPPED');
-            const rightBypassed =
-              nextStep && (step.status === 'SKIPPED' || nextStep.status === 'SKIPPED');
-
-            return (
-              <div key={step.id} className="flex flex-col items-center text-center min-w-0">
-                {/* Node + Left/Right Horizontal Rails */}
-                <div className="relative w-full flex items-center justify-center h-9">
-                  {/* Left half-rail */}
-                  {idx > 0 && (
-                    <div
-                      aria-hidden="true"
-                      className={`absolute left-0 right-1/2 top-1/2 -translate-y-1/2 ${
-                        leftTraversed
-                          ? leftBypassed
-                            ? 'border-t-2 border-dashed border-emerald-500/60'
-                            : 'h-[2px] bg-emerald-500 dark:bg-emerald-400'
-                          : 'border-t-2 border-dashed border-slate-300 dark:border-slate-700'
-                      }`}
-                    />
-                  )}
-
-                  {/* Right half-rail */}
-                  {idx < model.steps.length - 1 && (
-                    <div
-                      aria-hidden="true"
-                      className={`absolute left-1/2 right-0 top-1/2 -translate-y-1/2 ${
-                        rightTraversed
-                          ? rightBypassed
-                            ? 'border-t-2 border-dashed border-emerald-500/60'
-                            : 'h-[2px] bg-emerald-500 dark:bg-emerald-400'
-                          : 'border-t-2 border-dashed border-slate-300 dark:border-slate-700'
-                      }`}
-                    />
-                  )}
-
-                  {/* Leg transit duration indicator over incoming segment */}
-                  {step.legDaysFromPrev !== null && step.legDaysFromPrev !== undefined && (
-                    <span
-                      title={t('rdaTracking.transitTimeToStep', { step: step.title })}
-                      className="absolute -top-2.5 left-0 -translate-x-1/2 text-[10px] font-mono tabular-nums font-semibold text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-950 px-1"
-                    >
-                      +{step.legDaysFromPrev}d
-                    </span>
-                  )}
-
-                  {/* Step Circle */}
-                  <div
-                    className={`relative z-10 w-8 h-8 rounded-full flex items-center justify-center transition-transform duration-150 ${visual.circle}`}
-                  >
-                    {visual.icon}
-                  </div>
-                </div>
-
-                {/* Step Title, Explicit State, Date & Detail */}
-                <div className="mt-2 px-1 w-full min-w-0 space-y-0.5">
-                  <div className={`text-xs font-bold leading-tight truncate ${visual.titleColor}`}>
-                    {step.title}
-                  </div>
-                  <div className={`text-[11px] font-semibold leading-tight ${visual.statusColor}`}>
-                    {step.statusText}
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-700 dark:text-slate-300 tabular-nums truncate pt-0.5">
-                    {step.dateStr}
-                  </div>
-                  <div
-                    className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate"
-                    title={step.detail}
-                  >
-                    {step.detail}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* MOBILE VERTICAL TRACK */}
-      <div className="sm:hidden px-4 py-4">
-        <ol className="space-y-0">
-          {model.steps.map((step, idx) => {
-            const visual = getNodeVisual(step);
-            const nextStep = idx < model.steps.length - 1 ? model.steps[idx + 1] : null;
-            const downTraversed = nextStep ? isConnectorTraversed(step, nextStep) : false;
-            const isLast = idx === model.steps.length - 1;
-
-            return (
-              <li key={step.id} className="relative flex gap-3.5 pb-4 last:pb-0">
-                {/* Vertical connector line */}
-                {!isLast && (
-                  <span
-                    aria-hidden="true"
-                    className={`absolute left-[15px] top-8 bottom-0 ${
-                      downTraversed
-                        ? 'w-[2px] bg-emerald-500 dark:bg-emerald-400'
-                        : 'border-l-2 border-dashed border-slate-300 dark:border-slate-700'
-                    }`}
-                  />
-                )}
-
-                {/* Node */}
-                <div
-                  className={`relative z-10 w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${visual.circle}`}
-                >
-                  {visual.icon}
-                </div>
-
-                {/* Content */}
-                <div className="min-w-0 flex-1 pt-0.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="min-w-0 flex items-baseline gap-1.5 flex-wrap">
-                      <span className={`text-xs font-bold ${visual.titleColor}`}>{step.title}</span>
-                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                        · {step.zoneLabel}
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-mono text-slate-700 dark:text-slate-300 tabular-nums shrink-0">
-                      {step.dateStr}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 mt-0.5">
-                    <span className={`text-[11px] font-semibold ${visual.statusColor}`}>
-                      {step.statusText}
-                    </span>
-                    {step.legDaysFromPrev !== null && step.legDaysFromPrev !== undefined && (
-                      <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        +{step.legDaysFromPrev}{t('rdaTracking.dTransit')}</span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    {step.detail}
-                  </p>
-                </div>
-              </li>
-            );
-          })}
-        </ol>
+        {/* Card 2: Final Destination */}
+        <article className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col">
+          <div>
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              {t('rdaTracking.finalDestination')}
+            </div>
+            <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5 leading-snug">
+              {model.destinationTitle}
+            </h4>
+          </div>
+          <FieldList rows={model.destinationRows} />
+        </article>
       </div>
     </section>
   );

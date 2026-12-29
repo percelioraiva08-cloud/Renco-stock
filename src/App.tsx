@@ -57,6 +57,7 @@ const ActivityView = lazy(() => import('./components/Views/ActivityView').then(m
 const RdaTrackingView = lazy(() => import('./components/Views/RdaTrackingView').then(m => ({ default: m.RdaTrackingView })));
 const RdaTrackingAdminView = lazy(() => import('./components/Views/RdaTrackingAdminView').then(m => ({ default: m.RdaTrackingAdminView })));
 const RdaTrackingPortal = lazy(() => import('./components/Views/RdaTrackingPortal').then(m => ({ default: m.RdaTrackingPortal })));
+const PoView = lazy(() => import('./components/Views/PoView').then(m => ({ default: m.PoView })));
 
 // Modais carregados sob demanda
 const ModalEntrada = lazy(() => import('./components/ModalEntrada').then(m => ({ default: m.ModalEntrada })));
@@ -3235,6 +3236,18 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
                   {t('shell.rdaResponsiblesAdminOnly')}</p>
               </div>
             )
+          )}
+
+          {/* TAB: PO (LEITURA DE PO EM PDF E ACTUALIZAÇÃO DE RDA / RASTREIO) */}
+          {activeTab === 'po' && currentUser && (
+            <SectionErrorBoundary fallbackTitle={t('po.title')}>
+              <PoView
+                userRole={userRole}
+                onPoConfirmed={() => {
+                  void handleApplyFileUpdate();
+                }}
+              />
+            </SectionErrorBoundary>
           )}
 
           {/* TAB: CRIAR RDA & GERADOR EXCEL */}

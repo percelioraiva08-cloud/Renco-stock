@@ -1,0 +1,152 @@
+import type {
+  PoConfirmRequest,
+  PoConfirmResponse,
+  PoExportExcelRequest,
+  PoExtractResponse,
+  PoRdaCandidateSnapshot,
+  PoUploadHistoryItem,
+} from '../types/po';
+import { authService } from './authService';
+
+function buildAuthHeaders(includeJsonContentType = true): Record<string, string> {
+  const sess = authService.getCurrentSession();
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (sess) {
+    if (sess.id) headers['x-user-id'] = sess.id;
+    if (sess.username) headers['x-username'] = sess.username;
+    if (sess.funcao) headers['x-user-role'] = sess.funcao;
+  }
+  return headers;
+}
+
+async function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Falha ao ler o ficheiro PDF selecionado.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let parsed: any = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`Resposta inválida do servidor (HTTP ${res.status}).`);
+  }
+  if (!res.ok) {
+    const msg = parsed?.error || parsed?.message || `Erro HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return parsed as T;
+}
+
+export const poService = {
+  async extractPoPdf(file: File): Promise<PoExtractResponse> {
+    const pdfBase64 = await readFileAsBase64(file);
+    const res = await fetch('/api/po/extract', {
+      method: 'POST',
+      headers: buildAuthHeaders(true),
+      body: JSON.stringify({
+        fileName: file.name,
+        pdfBase64,
+      }),
+    });
+    return parseJsonResponse<PoExtractResponse>(res);
+  },
+
+  async searchRdaCandidates(params: {
+    q?: string;
+    rdaNo?: string;
+    warehouse?: string;
+    limit?: number;
+  }): Promise<PoRdaCandidateSnapshot[]> {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.rdaNo) qs.set('rdaNo', params.rdaNo);
+    if (params.warehouse) qs.set('warehouse', params.warehouse);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const res = await fetch(`/api/po/rda-candidates?${qs.toString()}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(false),
+    });
+    const data = await parseJsonResponse<{ success: boolean; candidates: PoRdaCandidateSnapshot[] }>(res);
+    return Array.isArray(data.candidates) ? data.candidates : [];
+  },
+
+  async confirmPoUpload(payload: PoConfirmRequest): Promise<PoConfirmResponse> {
+    const res = await fetch('/api/po/confirm', {
+      method: 'POST',
+      headers: buildAuthHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    return parseJsonResponse<PoConfirmResponse>(res);
+  },
+
+  async listUploads(params?: { q?: string; rdaNo?: string; limit?: number }): Promise<PoUploadHistoryItem[]> {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.rdaNo) qs.set('rdaNo', params.rdaNo);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const res = await fetch(`/api/po/uploads?${qs.toString()}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(false),
+    });
+    const data = await parseJsonResponse<{ success: boolean; uploads: PoUploadHistoryItem[] }>(res);
+    return Array.isArray(data.uploads) ? data.uploads : [];
+  },
+
+  async fetchPdfBlobUrl(uploadId: string): Promise<{ blobUrl: string; fileName: string }> {
+    const res = await fetch(`/api/po/uploads/${encodeURIComponent(uploadId)}/pdf`, {
+      method: 'GET',
+      headers: buildAuthHeaders(false),
+    });
+    if (!res.ok) {
+      let msg = `Erro HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/i);
+    const fileName = match?.[1] || `PO_${uploadId}.pdf`;
+    return { blobUrl: URL.createObjectURL(blob), fileName };
+  },
+
+  async exportPoExcel(payload: PoExportExcelRequest): Promise<{ blobUrl: string; fileName: string }> {
+    const res = await fetch('/api/po/export-excel', {
+      method: 'POST',
+      headers: buildAuthHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `Erro HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/i);
+    const fileName = match?.[1] || 'PO_Extraida.xlsx';
+    return { blobUrl: URL.createObjectURL(blob), fileName };
+  },
+};

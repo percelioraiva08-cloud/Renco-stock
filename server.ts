@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import compression from 'compression';
 import path from 'path';
 import fs from 'fs';
@@ -8,7 +8,7 @@ import zlib from 'zlib';
 import crypto from 'crypto';
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
-import { createServer as createViteServer } from 'vite';
+import type { ViteDevServer } from 'vite';
 import { syncDatabaseToSqlite, getDatabaseFromSqlite, getSqliteStats } from './src/db/sqliteDb.ts';
 import { computeCanonicalDatabaseDigest, computeWarehouseBreakdown } from './src/utils/integrityHash.ts';
 import { normalizePriceFieldsOnRecord, sumTotalEur } from './src/utils/stockValues.ts';
@@ -16,6 +16,7 @@ import { determineRecordWarehouse } from './src/utils/warehouseUtils.ts';
 import { syncSaidasWithMasterEquipamentos } from './src/utils/equipmentImport.ts';
 import { createRdaTrackingRouter } from './server/rdaTrackingRoutes.ts';
 import { invalidateTrackingSheetCache } from './server/rdaTrackingSheets.ts';
+import { registerPoRoutes } from './server/poRoutes.ts';
 
 function isPlaceholderSheetCell(val: any): boolean {
   if (val === undefined || val === null) return true;
@@ -1540,9 +1541,33 @@ async function startServer() {
     }
   }, 15000);
 
-  // Middleware para JSON com limite alargado
-  app.use(express.json({ limit: '20mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '20mb' }));
+  // Middleware para JSON com limite alargado (suporta base mestre multi-armazém e uploads Excel em base64)
+  app.use(express.json({ limit: '150mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '150mb' }));
+
+  // Tratamento limpo em JSON para erros de payload (evita stack trace HTML PayloadTooLargeError)
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {
+      console.warn('[BodyParser] Payload excedeu o limite permitido:', err.length || 'unknown');
+      res.status(413).json({
+        success: false,
+        error: 'O tamanho dos dados enviados excede o limite suportado pelo servidor (150 MB).',
+      });
+      return;
+    }
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as any).status === 400)) {
+      res.status(400).json({
+        success: false,
+        error: 'Formato JSON inválido no corpo do pedido.',
+      });
+      return;
+    }
+    next(err);
+  });
 
   // 1. Health check & SQLite Engine Status
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -7339,6 +7364,27 @@ async function startServer() {
   // 3.85 Módulo Rastreio de RDA (autenticação isolada, RBAC estrito e proxy Google Sheets server-side)
   app.use('/api/rda-tracking', createRdaTrackingRouter({ getSafeUsers }));
 
+  // 3.86 Módulo PO (leitura de POs em PDF via Gemini no servidor, confirmação editável e escrita em RDA + RASTREIO RDA)
+  registerPoRoutes(app, {
+    resolveRequesterFromHeaders,
+    getCachedOrFreshMasterData,
+    runWithMasterDbLock,
+    commitMasterJsonMutation,
+    getWarehouseWebAppUrl: (warehouse) => {
+      const settings = getSettings();
+      const map: Record<string, string | undefined> = (settings as any).warehouseUrls || {};
+      return String(map[warehouse] || settings.webAppUrl || process.env.GOOGLE_WEBAPP_URL || '').trim();
+    },
+    getMaputoTimestampServer,
+    appendAuditLog: (entry) => {
+      try {
+        appendAuditLogsServer([entry], true);
+      } catch (e) {
+        console.warn('[PO AuditLog warn]:', e);
+      }
+    },
+  });
+
   // 3.9 Fallback para rotas de API inexistentes (garante que chamadas /api nunca devolvam index.html do Vite)
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({
@@ -7407,18 +7453,20 @@ async function startServer() {
 
   // 4. Integração do Vite Middleware (inicialização não bloqueante para abrir a porta 3000 em <1s)
   if (process.env.NODE_ENV !== 'production') {
-    let viteInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
-    const viteReadyPromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: {
-          ignored: ['**/data/**', '**/dist/**', '**/.git/**'],
+    let viteInstance: ViteDevServer | null = null;
+    const viteReadyPromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: {
+            ignored: ['**/data/**', '**/dist/**', '**/.git/**'],
+          },
         },
-      },
-      appType: 'spa',
-    }).then((instance) => {
+        appType: 'spa',
+      })
+    ).then((instance) => {
       viteInstance = instance;
       return instance;
     });
@@ -7449,7 +7497,7 @@ async function startServer() {
     // Servir index.html transformado pelo Vite para rotas SPA de navegação
     app.use('*', async (req: Request, res: Response, next) => {
       const url = req.originalUrl;
-      let vite: Awaited<ReturnType<typeof createViteServer>> | null = viteInstance;
+      let vite: ViteDevServer | null = viteInstance;
       try {
         if (!vite) {
           vite = await viteReadyPromise;

@@ -33,6 +33,7 @@ import {
   Copy,
 } from 'lucide-react';
 import {
+  RdaMaterialItem,
   RdaTrackingGroup,
   RdaTrackingRow,
   TrackingRdasResponse,
@@ -49,9 +50,18 @@ import {
   RdaTrackingBottlenecksPanel,
   StageBottleneckId,
 } from './RdaTrackingAnalytics';
-import { RdaTrackingTimeline } from './RdaTrackingTimeline';
+import {
+  RdaTrackingTimeline,
+  isSerProvStatus,
+  resolveRdaDestination,
+  formatDateDDMMYYYY,
+  cleanTrackingText,
+  computeRdaTrackingStatus,
+  formatRdaCurrencyValue,
+} from './RdaTrackingTimeline';
 import { getActiveLocale } from '../../i18n/formatters';
 import { useLanguage, getActiveTranslation } from '../../i18n/LanguageContext';
+import { getCachedDatabase } from '../../services/sheetsService';
 
 interface RdaTrackingViewProps {
   /** True when rendered inside the isolated Responsável portal (no admin unlock needed) */
@@ -402,14 +412,14 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
   const [copiedScriptV31, setCopiedScriptV31] = useState<boolean>(false);
   const [showSyncGuide, setShowSyncGuide] = useState<boolean>(false);
 
-  // Independent Rastreio de RDA workspace sections (KPI Dashboard | Operational Tracking | Bottlenecks Queue)
-  const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('DASHBOARD');
+  // Independent Rastreio de RDA workspace sections (default: Operational Origin -> Destination Tracking)
+  const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('TRACKING');
   const [bottleneckStageFilter, setBottleneckStageFilter] = useState<StageBottleneckId | 'ALL'>('ALL');
 
-  // Most-recent location selector & chronological organization state
+  // Origin -> Destination selector & chronological organization state
   const [warehouseTab, setWarehouseTab] = useState<WarehouseTab>('ALL');
   const [onlyActiveRdas, setOnlyActiveRdas] = useState<boolean>(true);
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>('BY_DATE');
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('TABLE');
   const [sortOrder, setSortOrder] = useState<SortOrder>('DESC');
   const [sortBasis, setSortBasis] = useState<SortBasis>('ARRIVAL_DATE');
 
@@ -546,16 +556,309 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
     }
   };
 
-  // Base filtered RDAs (respects active RDAs toggle + search & attribute filters)
-  const baseFilteredGroups = useMemo(() => {
+  // Client-side fallback lookup of PURCHASE SITE, DESCRIPTION, and PART NUMBER from the synced RDA sheet cache
+  const clientRdaSheetLookup = useMemo(() => {
+    const byRdaPo = new Map<string, string>();
+    const byRda = new Map<string, string>();
+    const materialsByRdaPo = new Map<string, RdaMaterialItem[]>();
+    const materialsByRda = new Map<string, RdaMaterialItem[]>();
+    try {
+      const db = getCachedDatabase('ALL');
+      const rdaRows = Array.isArray(db?.rda) ? db.rda : [];
+      const seenIds = new Set<string>();
+      for (const rec of rdaRows) {
+        if (!rec || typeof rec !== 'object') continue;
+        const raw = rec as unknown as Record<string, unknown>;
+        if (raw.deleted === true) continue;
+        const recId = raw._id ? String(raw._id).trim() : '';
+        if (recId) {
+          if (seenIds.has(recId)) continue;
+          seenIds.add(recId);
+        }
+
+        const rdaRaw = String(
+          raw['Nº RDA'] ??
+            raw['N° RDA'] ??
+            raw['RDA Nº'] ??
+            raw['N RDA'] ??
+            raw['RDA NO'] ??
+            raw['RDA'] ??
+            raw['rdaNo'] ??
+            ''
+        ).trim();
+        if (!rdaRaw) continue;
+        const poRaw = String(
+          raw['PO Nº'] ??
+            raw['PO N°'] ??
+            raw['PO NO'] ??
+            raw['Nº PO'] ??
+            raw['N° PO'] ??
+            raw['PO'] ??
+            raw['poNo'] ??
+            ''
+        ).trim();
+
+        let site = '';
+        let description = '';
+        let partNumber = '';
+        let qtdRequested: number | string | undefined = undefined;
+        let unitM = '';
+        let unitPriceMzn = 0;
+        let totalPriceMzn = 0;
+        let unitPriceEur = 0;
+        let totalPriceEur = 0;
+
+        const parseNumVal = (rawVal: unknown): number => {
+          if (typeof rawVal === 'number') return Number.isFinite(rawVal) ? rawVal : 0;
+          const s = String(rawVal ?? '').trim().replace(/[^\d,.\-]/g, '');
+          if (!s) return 0;
+          const lastComma = s.lastIndexOf(',');
+          const lastDot = s.lastIndexOf('.');
+          let norm = s;
+          if (lastComma > lastDot) norm = s.replace(/\./g, '').replace(',', '.');
+          else if (lastDot > lastComma) norm = s.replace(/,/g, '');
+          const n = Number(norm);
+          return Number.isFinite(n) ? n : 0;
+        };
+
+        for (const [k, v] of Object.entries(raw)) {
+          if (v === null || v === undefined) continue;
+          const normKey = k.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+          if (
+            !site &&
+            (normKey === 'PURCHASE SITE' ||
+              normKey === 'LOCAL DE COMPRA' ||
+              normKey === 'LOCAL DE AQUISIÇÃO' ||
+              normKey === 'LOCAL DE AQUISICAO')
+          ) {
+            site = cleanTrackingText(String(v));
+          } else if (
+            !description &&
+            (normKey === 'DESCRIPTION / SHORT TEXT' ||
+              normKey === 'DESCRIPTION' ||
+              normKey === 'DESCRIÇÃO' ||
+              normKey === 'DESCRICAO' ||
+              normKey === 'MATERIAL')
+          ) {
+            description = cleanTrackingText(String(v));
+          } else if (
+            !partNumber &&
+            (normKey === 'N.S PART NUMBER' ||
+              normKey === 'N.S / PART NUMBER' ||
+              normKey === 'PART NUMBER' ||
+              normKey === 'PN')
+          ) {
+            partNumber = cleanTrackingText(String(v));
+          } else if (
+            qtdRequested === undefined &&
+            (normKey === 'QTD REQUESTED' || normKey === 'QTD')
+          ) {
+            const qtyStr = String(v).trim();
+            if (qtyStr !== '') qtdRequested = typeof v === 'number' ? v : qtyStr;
+          } else if (
+            !unitM &&
+            (normKey === 'UN. M' || normKey === 'UN M' || normKey === 'UN')
+          ) {
+            unitM = cleanTrackingText(String(v));
+          } else if (!unitPriceMzn && normKey === 'UNIT PRICE MZN') {
+            unitPriceMzn = parseNumVal(v);
+          } else if (!totalPriceMzn && normKey === 'TOTAL PRICE MZN') {
+            totalPriceMzn = parseNumVal(v);
+          } else if (!unitPriceEur && normKey === 'UNIT PRICE EUR') {
+            unitPriceEur = parseNumVal(v);
+          } else if (!totalPriceEur && normKey === 'TOTAL PRICE EUR') {
+            totalPriceEur = parseNumVal(v);
+          }
+        }
+
+        const rdaKey = rdaRaw.toUpperCase();
+        const poKey = poRaw.toUpperCase();
+
+        if (site) {
+          if (poKey) {
+            const composite = `${rdaKey}|${poKey}`;
+            if (!byRdaPo.has(composite)) byRdaPo.set(composite, site);
+          }
+          if (!byRda.has(rdaKey)) byRda.set(rdaKey, site);
+        }
+
+        if (description || partNumber || totalPriceMzn > 0 || totalPriceEur > 0) {
+          const matItem: RdaMaterialItem = {
+            description,
+            partNumber,
+            ...(poKey ? { poNo: poKey } : {}),
+            ...(qtdRequested !== undefined ? { qtdRequested } : {}),
+            ...(unitM ? { unitM } : {}),
+            ...(site ? { purchaseSite: site } : {}),
+            ...(unitPriceMzn > 0 ? { unitPriceMzn } : {}),
+            ...(totalPriceMzn > 0 ? { totalPriceMzn } : {}),
+            ...(unitPriceEur > 0 ? { unitPriceEur } : {}),
+            ...(totalPriceEur > 0 ? { totalPriceEur } : {}),
+          };
+          const rdaList = materialsByRda.get(rdaKey) || [];
+          rdaList.push(matItem);
+          materialsByRda.set(rdaKey, rdaList);
+
+          if (poKey) {
+            const composite = `${rdaKey}|${poKey}`;
+            const poList = materialsByRdaPo.get(composite) || [];
+            poList.push(matItem);
+            materialsByRdaPo.set(composite, poList);
+          }
+        }
+      }
+    } catch {
+      // Ignore client cache errors; server-side enrichment remains authoritative
+    }
+    return { byRdaPo, byRda, materialsByRdaPo, materialsByRda };
+  }, [data]);
+
+  // Exclude all RDAs/items with status SER.PROV and attach PURCHASE SITE, DESCRIPTION, PART NUMBER from RDA sheet when missing
+  const nonSerProvGroups = useMemo<RdaTrackingGroup[]>(() => {
     if (!data?.rdas) return [];
+    const resolveClientPurchaseSite = (rdaNo?: string, poNo?: string): string => {
+      const rdaKey = cleanTrackingText(rdaNo).toUpperCase();
+      if (!rdaKey) return '';
+      const poKey = cleanTrackingText(poNo).toUpperCase();
+      if (poKey) {
+        const exact = clientRdaSheetLookup.byRdaPo.get(`${rdaKey}|${poKey}`);
+        if (exact) return exact;
+      }
+      return clientRdaSheetLookup.byRda.get(rdaKey) || '';
+    };
+
+    const resolveClientMaterials = (rdaNo?: string, poNo?: string): RdaMaterialItem[] => {
+      const rdaKey = cleanTrackingText(rdaNo).toUpperCase();
+      if (!rdaKey) return [];
+      const poKey = cleanTrackingText(poNo).toUpperCase();
+      if (poKey) {
+        const exact = clientRdaSheetLookup.materialsByRdaPo.get(`${rdaKey}|${poKey}`);
+        if (exact && exact.length > 0) return exact;
+      }
+      return clientRdaSheetLookup.materialsByRda.get(rdaKey) || [];
+    };
+
+    const result: RdaTrackingGroup[] = [];
+    for (const g of data.rdas) {
+      if (isSerProvStatus(g.status)) continue;
+      const rawValidItems = (g.items || []).filter((it) => !isSerProvStatus(it.status));
+      if (rawValidItems.length === 0) continue;
+
+      const validItems = rawValidItems.map((it, idx) => {
+        const existingSite = cleanTrackingText(it.purchaseSite);
+        const fallbackSite =
+          existingSite ||
+          cleanTrackingText(g.purchaseSite) ||
+          resolveClientPurchaseSite(it.rdaNo || g.rdaNo, it.poNo || g.poNo);
+
+        const matchedMaterials =
+          it.materialItems && it.materialItems.length > 0
+            ? it.materialItems
+            : resolveClientMaterials(it.rdaNo || g.rdaNo, it.poNo || g.poNo);
+
+        const existingDesc = cleanTrackingText(it.description);
+        const existingPn = cleanTrackingText(it.partNumber);
+        const mappedMat =
+          rawValidItems.length === 1
+            ? matchedMaterials[0]
+            : matchedMaterials[idx] || (matchedMaterials.length === 1 ? matchedMaterials[0] : undefined);
+
+        return {
+          ...it,
+          ...(fallbackSite ? { purchaseSite: fallbackSite } : {}),
+          ...(!existingDesc && mappedMat?.description ? { description: mappedMat.description } : {}),
+          ...(!existingPn && mappedMat?.partNumber ? { partNumber: mappedMat.partNumber } : {}),
+          ...(it.qtdRequested === undefined && rawValidItems.length === 1 && matchedMaterials.length === 1 && mappedMat?.qtdRequested !== undefined
+            ? { qtdRequested: mappedMat.qtdRequested }
+            : it.qtdRequested === undefined && rawValidItems.length > 1 && mappedMat?.qtdRequested !== undefined
+              ? { qtdRequested: mappedMat.qtdRequested }
+              : {}),
+          ...(!it.unitM && mappedMat?.unitM ? { unitM: mappedMat.unitM } : {}),
+          ...(!(it.unitPriceMzn && it.unitPriceMzn > 0) && mappedMat?.unitPriceMzn ? { unitPriceMzn: mappedMat.unitPriceMzn } : {}),
+          ...(!(it.totalPriceMzn && it.totalPriceMzn > 0) && mappedMat?.totalPriceMzn ? { totalPriceMzn: mappedMat.totalPriceMzn } : {}),
+          ...(!(it.unitPriceEur && it.unitPriceEur > 0) && mappedMat?.unitPriceEur ? { unitPriceEur: mappedMat.unitPriceEur } : {}),
+          ...(!(it.totalPriceEur && it.totalPriceEur > 0) && mappedMat?.totalPriceEur ? { totalPriceEur: mappedMat.totalPriceEur } : {}),
+          ...(rawValidItems.length === 1 && matchedMaterials.length > 0
+            ? { materialItems: matchedMaterials }
+            : {}),
+        };
+      });
+
+      const groupPurchaseSite =
+        cleanTrackingText(g.purchaseSite) ||
+        validItems.map((it) => cleanTrackingText(it.purchaseSite)).find(Boolean) ||
+        resolveClientPurchaseSite(g.rdaNo, g.poNo);
+
+      const groupMaterialItems =
+        g.materialItems && g.materialItems.length > 0
+          ? g.materialItems
+          : resolveClientMaterials(g.rdaNo);
+
+      const fallbackMzn =
+        (g.totalValueMzn && g.totalValueMzn > 0
+          ? g.totalValueMzn
+          : groupMaterialItems.reduce((acc, m) => acc + (Number(m.totalPriceMzn) || 0), 0)) ||
+        validItems.reduce((acc, it) => acc + (Number(it.totalPriceMzn) || 0), 0);
+      const fallbackEur =
+        (g.totalValueEur && g.totalValueEur > 0
+          ? g.totalValueEur
+          : groupMaterialItems.reduce((acc, m) => acc + (Number(m.totalPriceEur) || 0), 0)) ||
+        validItems.reduce((acc, it) => acc + (Number(it.totalPriceEur) || 0), 0);
+
+      result.push({
+        ...g,
+        purchaseSite: groupPurchaseSite,
+        ...(fallbackMzn > 0 ? { totalValueMzn: Math.round(fallbackMzn * 100) / 100 } : {}),
+        ...(fallbackEur > 0 ? { totalValueEur: Math.round(fallbackEur * 100) / 100 } : {}),
+        ...(groupMaterialItems.length > 0 ? { materialItems: groupMaterialItems } : {}),
+        items: validItems,
+        itemCount: validItems.length,
+      });
+    }
+    return result;
+  }, [data, clientRdaSheetLookup]);
+
+  const eligibleSummary = useMemo(() => {
+    const statusCounts: Record<string, number> = {};
+    const projects = new Set<string>();
+    const suppliers = new Set<string>();
+    const requestors = new Set<string>();
+    let overdueCount = 0;
+    let highWaitingPoCount = 0;
+
+    for (const g of nonSerProvGroups) {
+      const stKey = cleanTrackingText(g.status) || 'SEM STATUS';
+      statusCounts[stKey] = (statusCounts[stKey] || 0) + 1;
+      if (g.isOverdue) overdueCount++;
+      if (g.isHighWaitingPo) highWaitingPoCount++;
+      if (cleanTrackingText(g.project)) projects.add(g.project);
+      if (cleanTrackingText(g.supplierAprov)) suppliers.add(g.supplierAprov);
+      if (cleanTrackingText(g.requestor)) requestors.add(g.requestor);
+    }
+
+    return {
+      totalRdas: nonSerProvGroups.length,
+      statusCounts,
+      overdueCount,
+      highWaitingPoCount,
+      facets: {
+        projects: Array.from(projects).sort((a, b) => a.localeCompare(b)),
+        suppliers: Array.from(suppliers).sort((a, b) => a.localeCompare(b)),
+        requestors: Array.from(requestors).sort((a, b) => a.localeCompare(b)),
+      },
+    };
+  }, [nonSerProvGroups]);
+
+  // Base filtered RDAs (excludes SER.PROV, respects active RDAs toggle + search & attribute filters)
+  const baseFilteredGroups = useMemo(() => {
+    if (nonSerProvGroups.length === 0) return [];
     const q = searchQuery.trim().toLowerCase();
     const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
     const toMs = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() : null;
     const filteringCancelledExplicitly =
       statusFilter !== 'TODOS' && isCancelledStatus(statusFilter);
 
-    return data.rdas.filter((g) => {
+    return nonSerProvGroups.filter((g) => {
       if (onlyActiveRdas && !filteringCancelledExplicitly && !isActiveRdaGroup(g)) {
         return false;
       }
@@ -570,35 +873,38 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
       if (onlyHighWaiting && !g.isHighWaitingPo) return false;
 
       if (fromMs || toMs) {
-        const latest = getLatestWarehouseArrival(g);
         const refMs =
           warehouseTab === 'PEMBA'
             ? parseDateMs(g.entradaPemba)
-            : warehouseTab === 'MAPUTO'
-              ? parseDateMs(g.entradaMaputo)
-              : warehouseTab === 'ITALY'
-                ? parseDateMs(g.entradaItaly)
-                : sortBasis === 'ARRIVAL_DATE'
-                  ? latest.ms ?? parseDateMs(g.rdaDate)
-                  : parseDateMs(g.rdaDate);
+            : sortBasis === 'ARRIVAL_DATE'
+              ? parseDateMs(g.entradaPemba) ?? parseDateMs(g.rdaDate)
+              : sortBasis === 'PREV_ENTREGA'
+                ? parseDateMs(g.prevEntrega)
+                : parseDateMs(g.rdaDate);
         if (!refMs) return false;
         if (fromMs && refMs < fromMs) return false;
         if (toMs && refMs > toMs) return false;
       }
 
       if (q) {
+        const destLabel = resolveRdaDestination(g.rdaNo, g.items[0]?.warehouseId);
         const haystack = [
           g.rdaNo,
           g.poNo,
           g.requestor,
           g.project,
+          g.purchaseSite || '',
           g.supplierAprov,
+          destLabel,
           g.assetNo,
           g.status,
           g.entradaPemba,
-          g.entradaMaputo,
-          g.entradaItaly,
-          ...g.items.map((i) => `${i.poNo} ${i.description || ''} ${i.assetNo} ${i.supplierAprov}`),
+          g.prevEntrega,
+          ...g.items.map(
+            (i) =>
+              `${i.poNo} ${i.description || ''} ${i.partNumber || ''} ${i.assetNo} ${i.purchaseSite || ''} ${i.supplierAprov}`
+          ),
+          ...(g.materialItems || []).map((m) => `${m.description} ${m.partNumber}`),
         ]
           .join(' ')
           .toLowerCase();
@@ -608,7 +914,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
       return true;
     });
   }, [
-    data,
+    nonSerProvGroups,
     onlyActiveRdas,
     searchQuery,
     statusFilter,
@@ -624,15 +930,13 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
   ]);
 
   const cancelledTotalCount = useMemo(() => {
-    if (!data?.rdas) return 0;
-    return data.rdas.filter((g) => !isActiveRdaGroup(g)).length;
-  }, [data]);
+    return nonSerProvGroups.filter((g) => !isActiveRdaGroup(g)).length;
+  }, [nonSerProvGroups]);
 
   const inTransitTotalCount = useMemo(() => {
-    if (!data?.rdas) return 0;
-    return data.rdas.filter((g) => !isReceivedStatus(g.status) && !isCancelledStatus(g.status))
+    return nonSerProvGroups.filter((g) => !isReceivedStatus(g.status) && !isCancelledStatus(g.status))
       .length;
-  }, [data]);
+  }, [nonSerProvGroups]);
 
   const isInTransitTab = workspaceSection === 'IN_TRANSIT';
 
@@ -646,7 +950,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
     return baseFilteredGroups;
   }, [baseFilteredGroups, workspaceSection]);
 
-  // Dynamic KPI & Bottleneck Analytics (recalculates live from active search/project/supplier/requestor scope)
+  // Dynamic KPI & Bottleneck Analytics (recalculates live from active non-SER.PROV scope)
   const analytics = useMemo(
     () => computeTrackingAnalytics(baseFilteredGroups),
     [baseFilteredGroups]
@@ -657,17 +961,13 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
     setOnlyOverdue(false);
     setOnlyHighWaiting(false);
     setStatusFilter('TODOS');
-    if (stageId === 'STUCK_ITALY') {
-      setWarehouseTab('ITALY');
-      setLayoutMode('BY_DATE');
-      setWorkspaceSection('TRACKING');
-    } else if (stageId === 'STUCK_MAPUTO') {
-      setWarehouseTab('MAPUTO');
-      setLayoutMode('BY_DATE');
-      setWorkspaceSection('TRACKING');
-    } else if (stageId === 'AT_PEMBA_OPEN') {
+    if (stageId === 'AT_PEMBA_OPEN') {
       setWarehouseTab('PEMBA');
-      setLayoutMode('BY_DATE');
+      setLayoutMode('TABLE');
+      setWorkspaceSection('TRACKING');
+    } else if (stageId === 'STUCK_ITALY' || stageId === 'STUCK_MAPUTO') {
+      setWarehouseTab('PENDING_ARRIVAL');
+      setLayoutMode('TABLE');
       setWorkspaceSection('TRACKING');
     } else {
       setBottleneckStageFilter(stageId);
@@ -689,39 +989,20 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
     setProjectFilter((prev) => (prev === project ? 'TODOS' : project));
   }, []);
 
-  // Most-recent location stats (each RDA counted strictly once in its latest warehouse)
+  // Direct Origin -> Final Destination stats (no transit hubs)
   const warehouseStats = useMemo(() => {
     let pemba = 0;
-    let maputo = 0;
-    let italy = 0;
     let pendingArrival = 0;
-
     let latestPembaMs: number | null = null;
     let latestPembaStr = '';
-    let latestMaputoMs: number | null = null;
-    let latestMaputoStr = '';
-    let latestItalyMs: number | null = null;
-    let latestItalyStr = '';
 
     for (const g of activeWorkspaceGroups) {
-      const latest = getLatestWarehouseArrival(g);
-      if (latest.warehouse === 'PEMBA' && latest.ms !== null) {
+      const pembaMs = parseDateMs(g.entradaPemba);
+      if (pembaMs !== null || isReceivedStatus(g.status)) {
         pemba++;
-        if (latestPembaMs === null || latest.ms > latestPembaMs) {
-          latestPembaMs = latest.ms;
-          latestPembaStr = latest.dateStr;
-        }
-      } else if (latest.warehouse === 'MAPUTO' && latest.ms !== null) {
-        maputo++;
-        if (latestMaputoMs === null || latest.ms > latestMaputoMs) {
-          latestMaputoMs = latest.ms;
-          latestMaputoStr = latest.dateStr;
-        }
-      } else if (latest.warehouse === 'ITALY' && latest.ms !== null) {
-        italy++;
-        if (latestItalyMs === null || latest.ms > latestItalyMs) {
-          latestItalyMs = latest.ms;
-          latestItalyStr = latest.dateStr;
+        if (pembaMs !== null && (latestPembaMs === null || pembaMs > latestPembaMs)) {
+          latestPembaMs = pembaMs;
+          latestPembaStr = formatDateDDMMYYYY(g.entradaPemba);
         }
       } else {
         pendingArrival++;
@@ -731,31 +1012,48 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
     return {
       all: activeWorkspaceGroups.length,
       pemba,
-      maputo,
-      italy,
+      maputo: 0,
+      italy: 0,
       pendingArrival,
       latestPembaStr,
-      latestMaputoStr,
-      latestItalyStr,
+      latestMaputoStr: '',
+      latestItalyStr: '',
     };
   }, [activeWorkspaceGroups]);
 
-  // Filter strictly by most recent warehouse location + chronological sorting by entry date at that location
+  // Filter strictly by Origin -> Destination stage + chronological sorting
   const organizedGroups = useMemo(() => {
     const subset = activeWorkspaceGroups.filter((g) => {
       if (warehouseTab === 'ALL') return true;
-      const latest = getLatestWarehouseArrival(g);
-      if (warehouseTab === 'PENDING_ARRIVAL') {
-        return latest.warehouse === null;
+      const arrivedAtDest = Boolean(cleanTrackingText(g.entradaPemba)) || isReceivedStatus(g.status);
+      if (warehouseTab === 'PEMBA') {
+        return arrivedAtDest;
       }
-      return latest.warehouse === warehouseTab;
+      if (warehouseTab === 'PENDING_ARRIVAL') {
+        return !arrivedAtDest;
+      }
+      return true;
     });
 
     const dir = sortOrder === 'DESC' ? -1 : 1;
 
     return [...subset].sort((a, b) => {
-      const ea = getEffectiveDateForGroup(a, warehouseTab, sortBasis);
-      const eb = getEffectiveDateForGroup(b, warehouseTab, sortBasis);
+      const ea =
+        warehouseTab === 'PEMBA'
+          ? { ms: parseDateMs(a.entradaPemba) }
+          : sortBasis === 'PREV_ENTREGA'
+            ? { ms: parseDateMs(a.prevEntrega) }
+            : sortBasis === 'RDA_DATE'
+              ? { ms: parseDateMs(a.rdaDate) }
+              : { ms: parseDateMs(a.entradaPemba) ?? parseDateMs(a.rdaDate) };
+      const eb =
+        warehouseTab === 'PEMBA'
+          ? { ms: parseDateMs(b.entradaPemba) }
+          : sortBasis === 'PREV_ENTREGA'
+            ? { ms: parseDateMs(b.prevEntrega) }
+            : sortBasis === 'RDA_DATE'
+              ? { ms: parseDateMs(b.rdaDate) }
+              : { ms: parseDateMs(b.entradaPemba) ?? parseDateMs(b.rdaDate) };
 
       if (ea.ms !== null && eb.ms === null) return -1;
       if (ea.ms === null && eb.ms !== null) return 1;
@@ -851,15 +1149,13 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
   const selectedGroup: RdaTrackingGroup | null = useMemo(() => {
     if (!selectedRdaNo) return null;
     const target = selectedRdaNo.trim().toUpperCase();
-    if (data?.rdas) {
-      const found = data.rdas.find((g) => g.rdaNo.trim().toUpperCase() === target);
-      if (found) return found;
-    }
+    const found = nonSerProvGroups.find((g) => g.rdaNo.trim().toUpperCase() === target);
+    if (found) return found;
     if (selectedGroupSnapshot && selectedGroupSnapshot.rdaNo.trim().toUpperCase() === target) {
       return selectedGroupSnapshot;
     }
     return null;
-  }, [selectedRdaNo, data, selectedGroupSnapshot]);
+  }, [selectedRdaNo, nonSerProvGroups, selectedGroupSnapshot]);
 
   const activeItem: RdaTrackingRow | null = useMemo(() => {
     if (!selectedGroup) return null;
@@ -1091,198 +1387,154 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
 
   const profile = getTrackingSessionProfile();
   const canUpdate = data?.canUpdate ?? profile?.canUpdate ?? false;
-  const statusEntries = Object.entries(data?.statusCounts || {}).sort((a, b) => b[1] - a[1]);
+  const statusEntries = Object.entries(eligibleSummary.statusCounts).sort((a, b) => b[1] - a[1]);
 
-  // Sleek Single-Elevation RDA Card with Connected 3-Stop Transit Track (Zero Nested Cards)
+  // Corporate Single-Elevation RDA Card (Origin -> Final Destination, zero transit hubs)
   const renderRdaCard = (group: RdaTrackingGroup, focusedWarehouse?: WarehouseKey | null) => {
-    const st = getStatusVisual(group.status);
-    const latest = getLatestWarehouseArrival(group);
-    const currentWh: WarehouseKey | null =
-      focusedWarehouse ||
-      (warehouseTab === 'PEMBA' || warehouseTab === 'MAPUTO' || warehouseTab === 'ITALY'
-        ? warehouseTab
-        : latest.warehouse);
-
-    const cardSurfaceClass = group.isOverdue
-      ? 'border-rose-300 dark:border-rose-500/50 bg-white dark:bg-slate-900 hover:border-rose-400 dark:hover:border-rose-400'
-      : group.isHighWaitingPo
-        ? 'border-amber-300 dark:border-amber-500/50 bg-white dark:bg-slate-900 hover:border-amber-400 dark:hover:border-amber-400'
-        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700';
-
-    const stops: WarehouseKey[] = ['ITALY', 'MAPUTO', 'PEMBA'];
+    const computedStatus = computeRdaTrackingStatus(
+      {
+        status: group.status,
+        poNo: group.poNo,
+        poDate: group.poDate,
+        prevEntrega: group.prevEntrega,
+        entradaPemba: group.entradaPemba,
+        prevVencida: group.prevVencida,
+      },
+      t
+    );
+    const originPurchaseSite = cleanTrackingText(group.purchaseSite);
+    const destinationLabel = resolveRdaDestination(group.rdaNo, group.items[0]?.warehouseId);
 
     return (
       <button
         key={`${focusedWarehouse || warehouseTab}-${group.rdaNo}`}
         type="button"
         onClick={() => openDetail(group)}
-        className={`group text-left w-full rounded-xl border p-4 transition-colors duration-150 cursor-pointer flex flex-col justify-between gap-3.5 focus-visible:outline-2 focus-visible:outline-amber-500 ${cardSurfaceClass}`}
+        className="group text-left w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700 p-4 transition-colors duration-150 cursor-pointer flex flex-col justify-between gap-3.5 focus-visible:outline-2 focus-visible:outline-slate-500"
       >
-        {/* Header: Direct Lead (Nº RDA + Quiet Metadata + Semantic Status) */}
-        <div className="space-y-1.5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-baseline gap-2 flex-wrap">
-                <span className="text-base font-extrabold text-slate-900 dark:text-white tracking-tight font-mono tabular-nums">
-                  {group.rdaNo}
-                </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {group.itemCount} {group.itemCount === 1 ? 'linha' : 'linhas'}
-                </span>
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap mt-0.5 tabular-nums">
-                <span>{t('bottomNav.rda')} {group.rdaDate || '—'}</span>
-                <span aria-hidden="true">·</span>
-                <span>{t('rdaTracking.projAbbr')} {group.project || '—'}</span>
-                {group.assetNo && group.assetNo !== 'N/A' && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate max-w-[140px]">Asset {group.assetNo}</span>
-                  </>
-                )}
-              </div>
+        {/* Header: Nº RDA + Quiet Metadata + Formal Status (single color) */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="text-sm font-bold text-slate-900 dark:text-slate-100 tracking-tight font-mono tabular-nums">
+                {group.rdaNo}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {group.itemCount} {group.itemCount === 1 ? 'linha' : 'linhas'}
+              </span>
+              {((group.totalValueMzn || 0) > 0 || (group.totalValueEur || 0) > 0) && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                  <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                    {formatRdaCurrencyValue(group.totalValueMzn, group.totalValueEur)}
+                  </span>
+                </>
+              )}
             </div>
-
-            <span
-              className={`px-2 py-0.5 rounded-md text-[11px] font-bold tracking-tight shrink-0 whitespace-nowrap ${st.chipClass}`}
-            >
-              {st.label}
-            </span>
+            <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap mt-0.5 tabular-nums">
+              <span className="font-mono">{formatDateDDMMYYYY(group.rdaDate)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="truncate max-w-[160px]">{cleanTrackingText(group.requestor) || '—'}</span>
+              <span aria-hidden="true">·</span>
+              <span className="truncate max-w-[120px]">{cleanTrackingText(group.project) || '—'}</span>
+            </div>
           </div>
 
-          {/* Unboxed Risk Line (only when overdue or high waiting PO) */}
-          {(group.isOverdue || group.isHighWaitingPo) && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs font-semibold tabular-nums">
-              {group.isOverdue && (
-                <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{t('rdaTracking.overdueEtaColonPlus')}{group.prevVencida}d</span>
-                </span>
-              )}
-              {group.isHighWaitingPo && (
-                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  <span>{t('rdaTracking.poWaitColon')} {group.daysWaitingPo}d</span>
-                </span>
-              )}
-            </div>
-          )}
+          <span className={`text-xs font-semibold shrink-0 whitespace-nowrap ${computedStatus.toneClass}`}>
+            {computedStatus.label}
+          </span>
         </div>
 
-        {/* Clean 2x2 Key Logistics Metadata (Hairline top divider, no inner boxes) */}
-        <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs pt-3 border-t border-slate-100 dark:border-slate-800/80">
-          <div className="min-w-0">
-            <div className="text-[11px] text-slate-400 dark:text-slate-500">{t('rdaTracking.requestorEn')}</div>
-            <div className="font-semibold text-slate-800 dark:text-slate-200 truncate mt-0.5">
-              {group.requestor || '—'}
-            </div>
-          </div>
-
-          <div className="min-w-0">
-            <div className="text-[11px] text-slate-400 dark:text-slate-500">{t('inv.supplier')}</div>
-            <div className="font-semibold text-slate-800 dark:text-slate-200 truncate mt-0.5">
-              {group.supplierAprov || '—'}
-            </div>
-          </div>
-
-          <div className="min-w-0">
-            <div className="text-[11px] text-slate-400 dark:text-slate-500">{t('rdaTracking.poNoDate')}</div>
-            <div className="font-medium text-slate-800 dark:text-slate-200 truncate font-mono tabular-nums mt-0.5">
-              {group.poNo || '—'}
-              {group.poDate ? ` · ${group.poDate}` : ''}
-            </div>
-          </div>
-
+        {/* Direct Origin -> Final Destination Line */}
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2.5 py-3 border-y border-slate-100 dark:border-slate-800/80">
           <div className="min-w-0">
             <div className="text-[11px] text-slate-400 dark:text-slate-500">
-              {t('rdaTracking.etaPoWaitCol')}</div>
-            <div className="font-medium text-slate-800 dark:text-slate-200 truncate tabular-nums mt-0.5">
-              <span>{group.prevEntrega || '—'}</span>
-              <span className="text-slate-400"> · </span>
-              <span className={group.isHighWaitingPo ? 'text-amber-700 dark:text-amber-400 font-bold' : ''}>
-                {group.daysWaitingPo}d
-              </span>
+              {t('rdaTracking.origin')}
+            </div>
+            <div
+              title={originPurchaseSite || t('rdaTracking.originNotSpecified')}
+              className={`text-xs truncate mt-0.5 ${
+                originPurchaseSite
+                  ? 'font-semibold text-slate-900 dark:text-slate-100'
+                  : 'font-normal text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {originPurchaseSite || t('rdaTracking.originNotSpecified')}
+            </div>
+          </div>
+
+          <svg
+            aria-hidden="true"
+            className="w-6 h-4 text-slate-400 dark:text-slate-500 shrink-0"
+            viewBox="0 0 24 16"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <line
+              x1="1"
+              y1="8"
+              x2="20"
+              y2="8"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+            <path
+              d="M16 4L21 8L16 12"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+
+          <div className="min-w-0 text-right">
+            <div className="text-[11px] text-slate-400 dark:text-slate-500">
+              {t('rdaTracking.finalDestination')}
+            </div>
+            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate mt-0.5">
+              {destinationLabel}
             </div>
           </div>
         </div>
 
-        {/* Connected 3-Stop Corridor Track (W.H Italy — W.H Maputo — W.H Pemba) */}
-        <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80">
-          <div className="relative grid grid-cols-3 gap-2">
-            {/* Connecting Rail */}
-            <div
-              className="absolute top-[11px] left-[16%] right-[16%] h-px bg-slate-200 dark:bg-slate-800 pointer-events-none"
-              aria-hidden="true"
-            />
-            {stops.map((whKey) => {
-              const meta = WAREHOUSE_META[whKey];
-              const dateVal = group[meta.field];
-              const isArrived = Boolean(dateVal);
-              const isLatest = latest.warehouse === whKey && isArrived;
-              const isCurrent = currentWh === whKey && isArrived;
-
-              return (
-                <div key={whKey} className="relative flex flex-col items-center text-center min-w-0">
-                  <div
-                    className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold transition-transform z-10 ${
-                      isLatest || isCurrent
-                        ? meta.nodeActiveClass
-                        : isArrived
-                          ? meta.nodeReachedClass
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500'
-                    }`}
-                  >
-                    {isArrived ? <Check className="w-3.5 h-3.5" /> : meta.stepNum}
-                  </div>
-                  <span
-                    className={`mt-1.5 text-[11px] font-semibold truncate max-w-full ${
-                      isLatest || isCurrent
-                        ? meta.textClass
-                        : isArrived
-                          ? 'text-slate-700 dark:text-slate-300'
-                          : 'text-slate-400 dark:text-slate-500'
-                    }`}
-                  >
-                    {meta.shortLabel}
-                  </span>
-                  <span
-                    className={`text-[11px] font-mono tabular-nums truncate max-w-full ${
-                      isArrived
-                        ? 'font-semibold text-slate-900 dark:text-white'
-                        : 'text-slate-400 dark:text-slate-600'
-                    }`}
-                  >
-                    {dateVal || '—'}
-                  </span>
-                </div>
-              );
-            })}
+        {/* Clean Key Dates & PO Summary */}
+        <div className="grid grid-cols-3 gap-x-3 gap-y-1 text-xs">
+          <div className="min-w-0">
+            <div className="text-[11px] text-slate-400 dark:text-slate-500">
+              {t('rdaTracking.poNumberLabel')}
+            </div>
+            <div className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200 truncate mt-0.5">
+              {cleanTrackingText(group.poNo) || '—'}
+            </div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] text-slate-400 dark:text-slate-500">
+              {t('rdaTracking.expectedDeliveryLabel')}
+            </div>
+            <div className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200 truncate mt-0.5">
+              {formatDateDDMMYYYY(group.prevEntrega)}
+            </div>
+          </div>
+          <div className="min-w-0 text-right">
+            <div className="text-[11px] text-slate-400 dark:text-slate-500">
+              {t('rdaTracking.pembaEntryLabel')}
+            </div>
+            <div className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200 truncate mt-0.5">
+              {formatDateDDMMYYYY(group.entradaPemba)}
+            </div>
           </div>
         </div>
 
         {/* Footer Action Line */}
         <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 text-xs">
-          <span className="text-slate-500 dark:text-slate-400 truncate tabular-nums">
-            {isReceivedStatus(group.status) ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{t('rdaTracking.closedReceivedFinal')}</span>
-              </span>
-            ) : group.entradaPemba ? (
-              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                {t('rdaTracking.inPembaReadyClose')}</span>
-            ) : latest.warehouse ? (
-              <>
-                {t('rdaTracking.currentLocColon')}{' '}
-                <strong className={WAREHOUSE_META[latest.warehouse].textClass}>
-                  {WAREHOUSE_META[latest.warehouse].label}
-                </strong>
-              </>
-            ) : (
-              t('rdaTracking.noRecordedEntry')
-            )}
+          <span className="text-slate-500 dark:text-slate-400 truncate">
+            {t('rdaTracking.receiptConfirmationLabel')}:{' '}
+            <span className="font-medium text-slate-700 dark:text-slate-300">
+              {computedStatus.receiptConfirmation}
+            </span>
           </span>
-          <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200 group-hover:text-amber-600 dark:group-hover:text-amber-400 transition-colors shrink-0 whitespace-nowrap">
+          <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200 group-hover:text-slate-950 dark:group-hover:text-white transition-colors shrink-0 whitespace-nowrap">
             <span>
               {canUpdate
                 ? !isReceivedStatus(group.status) && group.entradaPemba
@@ -1300,13 +1552,11 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
   const dateFilterLabel =
     warehouseTab === 'PEMBA'
       ? 'Entrada W.H Pemba'
-      : warehouseTab === 'MAPUTO'
-        ? 'Entrada W.H Maputo'
-        : warehouseTab === 'ITALY'
-          ? 'Entrada W.H Italy'
-          : sortBasis === 'ARRIVAL_DATE'
-            ? 'Data Entrada / RDA'
-            : 'Data RDA';
+      : sortBasis === 'PREV_ENTREGA'
+        ? 'Previsão de entrega'
+        : sortBasis === 'ARRIVAL_DATE'
+          ? 'Data Entrada / RDA'
+          : 'Data RDA';
 
   return (
     <div className="w-full space-y-5">
@@ -1679,29 +1929,26 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
         <div className="px-4 sm:px-5 py-3 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             {isInTransitTab ? (
-              <Truck className="w-4 h-4 text-indigo-500 shrink-0" />
+              <Truck className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
             ) : (
-              <MapPin className="w-4 h-4 text-amber-500 shrink-0" />
+              <MapPin className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
             )}
             <div className="min-w-0">
               <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white leading-tight">
                 {isInTransitTab
                   ? t('rdaTracking.inTransitFullTitle')
-                  : onlyActiveRdas
-                    ? t('rdaTracking.latestLocActiveTitle')
-                    : t('rdaTracking.latestLocAllTitle')}
+                  : t('rdaTracking.originToDestinationLines')}
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {isInTransitTab
-                  ? t('rdaTracking.inTransitListDesc')
-                  : t('rdaTracking.filterLatestWarehouseDesc')}
+                {t('rdaTracking.originToDestDesc')}
               </p>
             </div>
           </div>
 
           {isInTransitTab ? (
-            <span className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200/80 dark:border-indigo-800/60 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 whitespace-nowrap shrink-0">
-              {t('rdaTracking.excludesReceivedCancelled')}</span>
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+              {t('rdaTracking.excludesReceivedCancelled')} · {t('rdaTracking.excludingSerProv')}
+            </span>
           ) : (
             <div className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 shrink-0">
               <button
@@ -1716,7 +1963,8 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                {t('rdaTracking.activeOnly')}</button>
+                {t('rdaTracking.activeOnly')}
+              </button>
               <button
                 type="button"
                 onClick={() => setOnlyActiveRdas(false)}
@@ -1732,21 +1980,18 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
           )}
         </div>
 
-        {/* 5 Corridor Segments Divided by Hairlines */}
+        {/* 3 Direct Origin -> Destination Segments Divided by Hairlines */}
         <div
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-slate-800"
+          className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-slate-800"
           role="radiogroup"
-          aria-label={t('rdaTracking.selectLatestLocation')}
+          aria-label={t('rdaTracking.originToDestinationLines')}
         >
-          {/* Segment 0: Todas Ativas / Todo Material em Trânsito */}
+          {/* Segment 0: Todas */}
           <button
             type="button"
             role="radio"
             aria-checked={warehouseTab === 'ALL'}
-            onClick={() => {
-              setWarehouseTab('ALL');
-              if (layoutMode === 'BOARD') setLayoutMode('BY_DATE');
-            }}
+            onClick={() => setWarehouseTab('ALL')}
             className={`relative text-left px-4 py-3.5 transition-colors cursor-pointer ${
               warehouseTab === 'ALL'
                 ? 'bg-slate-900/5 dark:bg-white/5'
@@ -1765,95 +2010,67 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                 {warehouseStats.all}
               </span>
               <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
-                {isInTransitTab ? t('rdaTracking.notReceived') : t('rdaTracking.global')}
+                {t('rdaTracking.excludingSerProv')}
               </span>
             </div>
             {warehouseTab === 'ALL' && (
-              <span className="absolute inset-x-0 bottom-0 h-[3px] bg-slate-900 dark:bg-white" />
+              <span className="absolute inset-x-0 bottom-0 h-[2px] bg-slate-900 dark:bg-white" />
             )}
           </button>
 
-          {/* Segments 1..3: Entrada W.H Italy -> W.H Maputo -> W.H Pemba */}
-          {(['ITALY', 'MAPUTO', 'PEMBA'] as WarehouseKey[]).map((key) => {
-            const meta = WAREHOUSE_META[key];
-            const isSelected = warehouseTab === key;
-            const count =
-              key === 'ITALY'
-                ? warehouseStats.italy
-                : key === 'MAPUTO'
-                  ? warehouseStats.maputo
-                  : warehouseStats.pemba;
-            const latestDate =
-              key === 'ITALY'
-                ? warehouseStats.latestItalyStr
-                : key === 'MAPUTO'
-                  ? warehouseStats.latestMaputoStr
-                  : warehouseStats.latestPembaStr;
-            const segmentRoleLabel =
-              isInTransitTab && key === 'PEMBA' ? t('rdaTracking.readyToClose') : t(meta.roleLabel);
-
-            return (
-              <button
-                key={key}
-                type="button"
-                role="radio"
-                aria-checked={isSelected}
-                onClick={() => {
-                  setWarehouseTab(key);
-                  if (layoutMode === 'BOARD') setLayoutMode('BY_DATE');
-                }}
-                className={`relative text-left px-4 py-3.5 transition-colors cursor-pointer ${
-                  isSelected
-                    ? meta.activeBgClass
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className={`text-[11px] font-bold truncate ${meta.textClass}`}>
-                    {meta.stepNum}. {meta.label} · {segmentRoleLabel}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-baseline justify-between gap-2">
-                  <span className="text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-                    {count}
-                  </span>
-                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                    {latestDate || t('rdaTracking.noEntries')}
-                  </span>
-                </div>
-                {isSelected && (
-                  <span className={`absolute inset-x-0 bottom-0 h-[3px] ${meta.indicatorClass}`} />
-                )}
-              </button>
-            );
-          })}
-
-          {/* Segment 4: Sem Entrada W.H */}
+          {/* Segment 1: Origem / Em curso */}
           <button
             type="button"
             role="radio"
             aria-checked={warehouseTab === 'PENDING_ARRIVAL'}
-            onClick={() => {
-              setWarehouseTab('PENDING_ARRIVAL');
-              if (layoutMode === 'BOARD') setLayoutMode('BY_DATE');
-            }}
-            className={`relative text-left px-4 py-3.5 transition-colors cursor-pointer col-span-2 sm:col-span-1 ${
+            onClick={() => setWarehouseTab('PENDING_ARRIVAL')}
+            className={`relative text-left px-4 py-3.5 transition-colors cursor-pointer ${
               warehouseTab === 'PENDING_ARRIVAL'
-                ? 'bg-amber-50 dark:bg-amber-950/35'
+                ? 'bg-slate-900/5 dark:bg-white/5'
                 : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
             }`}
           >
-            <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400 truncate">
-              {t('rdaTracking.noWhEntry')}</div>
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+              {t('rdaTracking.inCourseOrigin')}
+            </div>
             <div className="mt-1 flex items-baseline justify-between gap-2">
               <span className="text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
                 {warehouseStats.pendingArrival}
               </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {t('rdaTracking.waiting')}</span>
+              <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                {t('rdaTracking.receiptAwaitingArrival')}
+              </span>
             </div>
             {warehouseTab === 'PENDING_ARRIVAL' && (
-              <span className="absolute inset-x-0 bottom-0 h-[3px] bg-amber-500" />
+              <span className="absolute inset-x-0 bottom-0 h-[2px] bg-slate-900 dark:bg-white" />
+            )}
+          </button>
+
+          {/* Segment 2: Destino Final (W.H Pemba) */}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={warehouseTab === 'PEMBA'}
+            onClick={() => setWarehouseTab('PEMBA')}
+            className={`relative text-left px-4 py-3.5 transition-colors cursor-pointer ${
+              warehouseTab === 'PEMBA'
+                ? 'bg-slate-900/5 dark:bg-white/5'
+                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+            }`}
+          >
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+              W.H Pemba · {t('rdaTracking.finalDestination')}
+            </div>
+            <div className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
+                {warehouseStats.pemba}
+              </span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                {warehouseStats.latestPembaStr || t('rdaTracking.arrivedDestination')}
+              </span>
+            </div>
+            {warehouseTab === 'PEMBA' && (
+              <span className="absolute inset-x-0 bottom-0 h-[2px] bg-slate-900 dark:bg-white" />
             )}
           </button>
         </div>
@@ -1886,8 +2103,20 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
 
           {/* Controls Group */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* 3-Way Layout Switcher: Por Data | Tabela | 3 Armazéns */}
+            {/* 2-Way Layout Switcher: Linhas (Origem -> Destino) | Por Data */}
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setLayoutMode('TABLE')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
+                  layoutMode === 'TABLE'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Table2 className="w-3.5 h-3.5" />
+                <span>{t('rdaTracking.originToDestinationLines')}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setLayoutMode('BY_DATE')}
@@ -1899,33 +2128,6 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               >
                 <CalendarDays className="w-3.5 h-3.5" />
                 <span>{t('rdaTracking.byDate')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setLayoutMode('TABLE')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
-                  layoutMode === 'TABLE'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <Table2 className="w-3.5 h-3.5" />
-                <span>{t('rdaTracking.table')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLayoutMode('BOARD');
-                  setWarehouseTab('ALL');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
-                  layoutMode === 'BOARD'
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <Columns3 className="w-3.5 h-3.5" />
-                <span>{t('rdaTracking.threeWarehouses')}</span>
               </button>
             </div>
 
@@ -1995,12 +2197,13 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
           >
             {isInTransitTab
               ? t('rdaTracking.allInTransitCount', { count: inTransitTotalCount })
-              : `${t('common.all')} (${data?.totalRdas ?? 0})`}
+              : `${t('common.all')} (${eligibleSummary.totalRdas})`}
           </button>
 
           {statusEntries
             .filter(([st]) =>
-              isInTransitTab ? !isReceivedStatus(st) && !isCancelledStatus(st) : true
+              !isSerProvStatus(st) &&
+              (isInTransitTab ? !isReceivedStatus(st) && !isCancelledStatus(st) : true)
             )
             .map(([st, count]) => {
               const active = statusFilter === st;
@@ -2028,7 +2231,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               );
             })}
 
-          {(data?.overdueCount ?? 0) > 0 && (
+          {eligibleSummary.overdueCount > 0 && (
             <button
               type="button"
               onClick={() => setOnlyOverdue((v) => !v)}
@@ -2039,11 +2242,11 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               }`}
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>{t('rdaTracking.overduePrefix')}{data?.overdueCount})</span>
+              <span>{t('rdaTracking.overduePrefix')}{eligibleSummary.overdueCount})</span>
             </button>
           )}
 
-          {(data?.highWaitingPoCount ?? 0) > 0 && (
+          {eligibleSummary.highWaitingPoCount > 0 && (
             <button
               type="button"
               onClick={() => setOnlyHighWaiting((v) => !v)}
@@ -2054,7 +2257,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               }`}
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>{t('rdaTracking.poWaitParen')}{data?.highWaitingPoCount})</span>
+              <span>{t('rdaTracking.poWaitParen')}{eligibleSummary.highWaitingPoCount})</span>
             </button>
           )}
         </div>
@@ -2097,7 +2300,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                 className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white min-h-[40px]"
               >
                 <option value="TODOS">{t('rdaTracking.allProjects')}</option>
-                {(data?.facets.projects || []).map((p) => (
+                {eligibleSummary.facets.projects.map((p) => (
                   <option key={p} value={p}>
                     {p}
                   </option>
@@ -2114,7 +2317,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                 className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white min-h-[40px]"
               >
                 <option value="TODOS">{t('rdaTracking.allSuppliers')}</option>
-                {(data?.facets.suppliers || []).map((s) => (
+                {eligibleSummary.facets.suppliers.map((s) => (
                   <option key={s} value={s}>
                     {s}
                   </option>
@@ -2131,7 +2334,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                 className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white min-h-[40px]"
               >
                 <option value="TODOS">{t('rdaTracking.allRequestors')}</option>
-                {(data?.facets.requestors || []).map((r) => (
+                {eligibleSummary.facets.requestors.map((r) => (
                   <option key={r} value={r}>
                     {r}
                   </option>
@@ -2227,60 +2430,30 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
       )}
 
       {/* Quiet Summary Context Line */}
-      {!loading &&
-        data &&
-        (layoutMode === 'BOARD' ? activeWorkspaceGroups.length > 0 : organizedGroups.length > 0) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
-            <span>
-              {layoutMode === 'BOARD' ? (
-                <>
-                  {isInTransitTab
-                    ? t('rdaTracking.inTransitByCurrentLoc')
-                    : onlyActiveRdas
-                      ? t('rdaTracking.latestLocActiveParen')
-                      : t('rdaTracking.latestLocAllParen')}{' '}
-                  ·{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {t('rdaTracking.italyParen')}{warehouseStats.italy})
-                  </strong>{' '}
-                  ·{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {t('rdaTracking.maputoParen')}{warehouseStats.maputo})
-                  </strong>{' '}
-                  ·{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {t('rdaTracking.pembaParen')}{warehouseStats.pemba})
-                  </strong>
-                </>
-              ) : (
-                <>
-                  {t('common.showing')}{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {organizedGroups.length}
-                  </strong>{' '}
-                  {t('common.of')} {warehouseStats.all}{' '}
-                  {isInTransitTab
-                    ? t('rdaTracking.rdasInTransitNotReceived')
-                    : onlyActiveRdas
-                      ? t('rdaTracking.activeRdasPlural')
-                      : 'RDAs'}
-                  {warehouseTab === 'PEMBA' &&
-                    (isInTransitTab
-                      ? t('rdaTracking.dotInPembaToClose')
-                      : t('rdaTracking.dotCurrentLocPemba'))}
-                  {warehouseTab === 'MAPUTO' && t('rdaTracking.dotCurrentLocMaputo')}
-                  {warehouseTab === 'ITALY' && t('rdaTracking.dotCurrentLocItaly')}
-                  {warehouseTab === 'PENDING_ARRIVAL' && t('rdaTracking.dotNoWarehouseEntry')}
-                  {warehouseTab === 'ALL' &&
-                    sortBasis === 'ARRIVAL_DATE' &&
-                    t('rdaTracking.dotSortedChronoLatest')}
-                </>
-              )}
-            </span>
-            <span className="hidden sm:inline">
-              {t('rdaTracking.selectRdaPrompt')}</span>
-          </div>
-        )}
+      {!loading && data && organizedGroups.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
+          <span>
+            {t('common.showing')}{' '}
+            <strong className="text-slate-800 dark:text-slate-200">
+              {organizedGroups.length}
+            </strong>{' '}
+            {t('common.of')} {warehouseStats.all}{' '}
+            {isInTransitTab
+              ? t('rdaTracking.rdasInTransitNotReceived')
+              : onlyActiveRdas
+                ? t('rdaTracking.activeRdasPlural')
+                : 'RDAs'}
+            {' · '}
+            {t('rdaTracking.excludingSerProv')}
+            {warehouseTab === 'PEMBA' &&
+              (isInTransitTab
+                ? t('rdaTracking.dotInPembaToClose')
+                : t('rdaTracking.dotCurrentLocPemba'))}
+            {warehouseTab === 'PENDING_ARRIVAL' && ` · ${t('rdaTracking.inCourseOrigin')}`}
+          </span>
+          <span className="hidden sm:inline">{t('rdaTracking.selectRdaPrompt')}</span>
+        </div>
+      )}
 
       {/* LAYOUT 1: CHRONOLOGICAL BY ENTRY DATE (POR DATA) */}
       {!loading && data && layoutMode === 'BY_DATE' && dateSections.length > 0 && (
@@ -2323,35 +2496,45 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
         </div>
       )}
 
-      {/* LAYOUT 2: HIGH-DENSITY LOGISTICS TABLE (TABELA) */}
-      {!loading && data && layoutMode === 'TABLE' && organizedGroups.length > 0 && (
+      {/* LAYOUT 2: ORIGIN -> DESTINATION LINES TABLE */}
+      {!loading && data && (layoutMode === 'TABLE' || layoutMode === 'BOARD') && organizedGroups.length > 0 && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <th className="py-3 px-4 whitespace-nowrap">{t('modal.nRDA')}</th>
-                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.poNoDate')}</th>
-                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.requestorProject')}</th>
-                  <th className="py-3 px-3 whitespace-nowrap">{t('inv.supplier')}</th>
-                  <th className="py-3 px-3 whitespace-nowrap text-indigo-700 dark:text-indigo-300">
-                    W.H Italy
-                  </th>
-                  <th className="py-3 px-3 whitespace-nowrap text-sky-700 dark:text-sky-300">
-                    W.H Maputo
-                  </th>
-                  <th className="py-3 px-3 whitespace-nowrap text-emerald-700 dark:text-emerald-300">
-                    W.H Pemba
-                  </th>
-                  <th className="py-3 px-3 whitespace-nowrap text-right">{t('rdaTracking.etaOverdueCol')}</th>
-                  <th className="py-3 px-3 whitespace-nowrap">{t('rda.status')}</th>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  <th className="py-3 px-4 whitespace-nowrap">{t('rdaTracking.rdaNumber')}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.origin')}</th>
+                  <th className="py-3 px-1 w-8 text-center" aria-hidden="true" />
+                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.destinationCol')}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.poNumberLabel')}</th>
+                  <th className="py-3 px-3 whitespace-nowrap text-right">{t('rdaTracking.expectedDeliveryLabel')}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t('rdaTracking.statusLabel')}</th>
                   <th className="py-3 px-4 whitespace-nowrap text-right">{t('rdaTracking.action')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
                 {organizedGroups.map((group) => {
-                  const st = getStatusVisual(group.status);
-                  const latest = getLatestWarehouseArrival(group);
+                  const originPurchaseSite = cleanTrackingText(group.purchaseSite);
+                  const originMeta = [
+                    cleanTrackingText(group.supplierAprov),
+                    cleanTrackingText(group.requestor),
+                    cleanTrackingText(group.project),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  const destinationLabel = resolveRdaDestination(group.rdaNo, group.items[0]?.warehouseId);
+                  const computedStatus = computeRdaTrackingStatus(
+                    {
+                      status: group.status,
+                      poNo: group.poNo,
+                      poDate: group.poDate,
+                      prevEntrega: group.prevEntrega,
+                      entradaPemba: group.entradaPemba,
+                      prevVencida: group.prevVencida,
+                    },
+                    t
+                  );
                   return (
                     <tr
                       key={group.rdaNo}
@@ -2359,108 +2542,107 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                       className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
                     >
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           {group.rdaNo}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          {group.rdaDate || '—'} · {group.itemCount}{' '}
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                          {formatDateDDMMYYYY(group.rdaDate)} · {group.itemCount}{' '}
                           {group.itemCount === 1 ? 'linha' : 'linhas'}
                         </div>
                       </td>
+
+                      {/* Origin (PURCHASE SITE from RDA sheet) */}
+                      <td className="py-3 px-3 max-w-[230px]">
+                        <div
+                          title={originPurchaseSite || t('rdaTracking.originNotSpecified')}
+                          className={`truncate ${
+                            originPurchaseSite
+                              ? 'font-semibold text-slate-900 dark:text-slate-100'
+                              : 'font-normal text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {originPurchaseSite || t('rdaTracking.originNotSpecified')}
+                        </div>
+                        <div
+                          title={originMeta || undefined}
+                          className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5"
+                        >
+                          {originMeta || '—'}
+                        </div>
+                      </td>
+
+                      {/* Arrow Origin -> Destination */}
+                      <td className="py-3 px-1 text-center text-slate-400 dark:text-slate-500" aria-hidden="true">
+                        <svg
+                          className="w-5 h-4 mx-auto"
+                          viewBox="0 0 24 16"
+                          fill="none"
+                          xmlns="http://www.w3.org/2000/svg"
+                        >
+                          <line
+                            x1="1"
+                            y1="8"
+                            x2="20"
+                            y2="8"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                          />
+                          <path
+                            d="M16 4L21 8L16 12"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </td>
+
+                      {/* Final Destination */}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          {destinationLabel}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                          {t('rdaTracking.pembaEntryLabel')}: {formatDateDDMMYYYY(group.entradaPemba)}
+                        </div>
+                      </td>
+
+                      {/* PO */}
                       <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums">
                         <div className="font-medium text-slate-800 dark:text-slate-200 max-w-[140px] truncate">
-                          {group.poNo || '—'}
+                          {cleanTrackingText(group.poNo) || '—'}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {group.poDate || t('rdaTracking.noPo')}
-                          {group.isHighWaitingPo && (
-                            <span className="ml-1.5 text-amber-700 dark:text-amber-400 font-semibold">
-                              ({group.daysWaitingPo}d)
-                            </span>
-                          )}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {formatDateDDMMYYYY(group.poDate)}
                         </div>
                       </td>
-                      <td className="py-3 px-3 max-w-[180px]">
-                        <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                          {group.requestor || '—'}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {t('rdaTracking.projAbbr')} {group.project || '—'}
-                          {group.assetNo && group.assetNo !== 'N/A' ? ` · ${group.assetNo}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 max-w-[170px]">
-                        <div className="text-slate-700 dark:text-slate-300 truncate">
-                          {group.supplierAprov || '—'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums">
-                        <span
-                          className={
-                            latest.warehouse === 'ITALY'
-                              ? 'font-bold text-indigo-700 dark:text-indigo-300'
-                              : group.entradaItaly
-                                ? 'text-slate-700 dark:text-slate-300'
-                                : 'text-slate-400 dark:text-slate-600'
-                          }
-                        >
-                          {group.entradaItaly || '—'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums">
-                        <span
-                          className={
-                            latest.warehouse === 'MAPUTO'
-                              ? 'font-bold text-sky-700 dark:text-sky-300'
-                              : group.entradaMaputo
-                                ? 'text-slate-700 dark:text-slate-300'
-                                : 'text-slate-400 dark:text-slate-600'
-                          }
-                        >
-                          {group.entradaMaputo || '—'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums">
-                        <span
-                          className={
-                            latest.warehouse === 'PEMBA'
-                              ? 'font-bold text-emerald-700 dark:text-emerald-300'
-                              : group.entradaPemba
-                                ? 'text-slate-700 dark:text-slate-300'
-                                : 'text-slate-400 dark:text-slate-600'
-                          }
-                        >
-                          {group.entradaPemba || '—'}
-                        </span>
-                      </td>
+
+                      {/* Expected Delivery */}
                       <td className="py-3 px-3 whitespace-nowrap text-right font-mono tabular-nums">
                         <div className="text-slate-700 dark:text-slate-300">
-                          {group.prevEntrega || '—'}
+                          {formatDateDDMMYYYY(group.prevEntrega)}
                         </div>
-                        {group.isOverdue && (
-                          <div className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
-                            +{group.prevVencida}{t('rdaTracking.dLate')}</div>
-                        )}
                       </td>
+
+                      {/* Formal Status (single color) + Receipt Confirmation */}
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${st.chipClass}`}
-                        >
-                          {st.label}
-                        </span>
-                        {!isReceivedStatus(group.status) && group.entradaPemba && (
-                          <div className="text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                            {t('rdaTracking.readyToClose')}</div>
-                        )}
+                        <div className={`font-semibold ${computedStatus.toneClass}`}>
+                          {computedStatus.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {computedStatus.receiptConfirmation}
+                        </div>
                       </td>
+
                       <td className="py-3 px-4 whitespace-nowrap text-right">
-                        <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400">
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white">
                           <span>
                             {canUpdate
                               ? !isReceivedStatus(group.status) && group.entradaPemba
                                 ? t('common.close')
                                 : t('rdaTracking.refresh')
-                              : 'Ver'}
+                              : t('common.details')}
                           </span>
                           <ChevronRight className="w-3.5 h-3.5" />
                         </span>
@@ -2471,48 +2653,6 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               </tbody>
             </table>
           </div>
-        </div>
-      )}
-
-      {/* LAYOUT 3: 3-WAREHOUSE MOST-RECENT LOCATION BOARD (ITALY | MAPUTO | PEMBA) */}
-      {!loading && data && layoutMode === 'BOARD' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
-          {warehouseBoardColumns.map(({ meta, items }) => (
-            <div
-              key={meta.key}
-              className="rounded-2xl bg-slate-100/70 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 overflow-hidden"
-            >
-              <div
-                className={`px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 ${meta.subtleBgClass}`}
-              >
-                <div className="min-w-0">
-                  <div className={`text-sm font-bold flex items-center gap-2 ${meta.textClass}`}>
-                    <span>
-                      {meta.stepNum}. {meta.label} ({t(meta.roleLabel)})
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    {t('rdaTracking.whereMaterialIsNow')} {sortOrder === 'DESC' ? t('rdaTracking.newestLower') : t('rdaTracking.oldestLower')}
-                  </p>
-                </div>
-                <span className="text-lg font-extrabold text-slate-900 dark:text-white tabular-nums shrink-0">
-                  {items.length}
-                </span>
-              </div>
-
-              <div className="p-3">
-                {items.length === 0 ? (
-                  <div className="py-10 px-4 text-center text-xs text-slate-400 dark:text-slate-500">
-                    {t('rdaTracking.noRdasLatestIn')} {meta.label}.
-                  </div>
-                ) : (
-                  <div className="space-y-3 max-h-[72vh] overflow-y-auto pr-0.5">
-                    {items.map((group) => renderRdaCard(group, meta.key))}
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
         </div>
       )}
         </>
@@ -2647,6 +2787,18 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                     {activeItem.supplierAprov || '—'}
                   </div>
                 </div>
+                <div className="col-span-2 sm:col-span-3">
+                  <div className="text-[11px] text-slate-400">{t('table.description')}</div>
+                  <div className="font-semibold text-slate-900 dark:text-white mt-0.5 break-words">
+                    {cleanTrackingText(activeItem.description) || '—'}
+                  </div>
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <div className="text-[11px] text-slate-400">{t('table.partNumber')}</div>
+                  <div className="font-semibold font-mono text-slate-900 dark:text-white mt-0.5 break-words">
+                    {cleanTrackingText(activeItem.partNumber) || '—'}
+                  </div>
+                </div>
               </div>
 
               {/* Standardized Closure Banner / 1-Click Closure Action */}
@@ -2740,7 +2892,8 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      {t('rdaTracking.statusColO')}</label>
+                      {t('rdaTracking.statusColO')}
+                    </label>
                     <select
                       value={editStatus}
                       onChange={(e) => setEditStatus(e.target.value)}
@@ -2751,8 +2904,8 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                       {Array.from(
                         new Set([
                           'RECEIVED',
-                          ...(data?.availableStatuses || []),
-                          ...(editStatus ? [editStatus] : []),
+                          ...(data?.availableStatuses || []).filter((st) => !isSerProvStatus(st)),
+                          ...(editStatus && !isSerProvStatus(editStatus) ? [editStatus] : []),
                         ])
                       ).map((st) => (
                         <option key={st} value={st}>
@@ -2762,75 +2915,21 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                     </select>
                   </div>
 
-                  {/* Entrada W.H Italy */}
+                  {/* Entrada W.H Pemba (Destino Final) */}
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <label className="text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                        {t('rdaTracking.entryWhItalyColL')}</label>
-                      {canUpdate && (
-                        <button
-                          type="button"
-                          onClick={() => setEditItaly(getTodayIso())}
-                          disabled={saving}
-                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer disabled:opacity-50"
-                        >
-                          {t('common.today')}</button>
-                      )}
-                    </div>
-                    <input
-                      type="date"
-                      value={editItaly}
-                      onChange={(e) => setEditItaly(e.target.value)}
-                      disabled={!canUpdate || saving}
-                      className={`w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-50 dark:bg-slate-950 border text-slate-900 dark:text-white disabled:opacity-60 min-h-[44px] ${
-                        warehouseTab === 'ITALY'
-                          ? 'border-indigo-500 ring-1 ring-indigo-500/40'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
-                    />
-                  </div>
-
-                  {/* Entrada W.H Maputo */}
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <label className="text-xs font-semibold text-sky-700 dark:text-sky-300">
-                        {t('rdaTracking.entryWhMaputoColK')}</label>
-                      {canUpdate && (
-                        <button
-                          type="button"
-                          onClick={() => setEditMaputo(getTodayIso())}
-                          disabled={saving}
-                          className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer disabled:opacity-50"
-                        >
-                          {t('common.today')}</button>
-                      )}
-                    </div>
-                    <input
-                      type="date"
-                      value={editMaputo}
-                      onChange={(e) => setEditMaputo(e.target.value)}
-                      disabled={!canUpdate || saving}
-                      className={`w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-50 dark:bg-slate-950 border text-slate-900 dark:text-white disabled:opacity-60 min-h-[44px] ${
-                        warehouseTab === 'MAPUTO'
-                          ? 'border-sky-500 ring-1 ring-sky-500/40'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
-                    />
-                  </div>
-
-                  {/* Entrada W.H Pemba */}
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <label className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                        {t('rdaTracking.entryWhPembaColM')}</label>
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        {t('rdaTracking.entryWhPembaColM')}
+                      </label>
                       {canUpdate && (
                         <button
                           type="button"
                           onClick={() => setEditPemba(getTodayIso())}
                           disabled={saving}
-                          className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer disabled:opacity-50"
+                          className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:underline cursor-pointer disabled:opacity-50"
                         >
-                          {t('common.today')}</button>
+                          {t('common.today')}
+                        </button>
                       )}
                     </div>
                     <input
@@ -2838,11 +2937,7 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
                       value={editPemba}
                       onChange={(e) => setEditPemba(e.target.value)}
                       disabled={!canUpdate || saving}
-                      className={`w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-50 dark:bg-slate-950 border text-slate-900 dark:text-white disabled:opacity-60 min-h-[44px] ${
-                        warehouseTab === 'PEMBA'
-                          ? 'border-emerald-500 ring-1 ring-emerald-500/40'
-                          : 'border-slate-200 dark:border-slate-700'
-                      }`}
+                      className="w-full px-3 py-2.5 rounded-xl text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white disabled:opacity-60 min-h-[44px]"
                     />
                   </div>
                 </div>
@@ -2907,93 +3002,176 @@ export const RdaTrackingView: React.FC<RdaTrackingViewProps> = ({
               </div>
 
               {/* 4. All Line Items Inside This RDA */}
-              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                <h3 className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                  <FileText className="w-4 h-4 text-amber-500" />
-                  <span>
-                    {t('rdaTracking.rdaItems')} {selectedGroup.rdaNo} ({selectedGroup.itemCount})
-                  </span>
-                </h3>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                  {selectedGroup.items.map((item, idx) => {
-                    const isSelected = item.rowKey === activeItem.rowKey;
-                    const itemSt = getStatusVisual(item.status);
-                    return (
-                      <button
-                        key={item.rowKey}
-                        type="button"
-                        onClick={() => setSelectedRowKey(item.rowKey)}
-                        className={`w-full text-left p-3.5 transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-amber-50/80 dark:bg-amber-950/30'
-                            : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
-                              <span className="font-mono text-slate-400 dark:text-slate-500">
-                                #{idx + 1} {t('rdaTracking.lineParenPrefix')}{item.rowNumber})
-                              </span>
-                              <span>{item.description || `PO ${item.poNo || '—'}`}</span>
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-                              <span>PO {item.poNo || '—'}</span>
-                              <span>·</span>
-                              <span>Asset {item.assetNo || '—'}</span>
-                              <span>·</span>
-                              <span>{item.supplierAprov || '—'}</span>
-                              {item.qtdRequested ? (
-                                <>
-                                  <span>·</span>
-                                  <span>
-                                    {t('table.quantity')} {item.qtdRequested} {item.unitM || ''}
-                                  </span>
-                                </>
-                              ) : null}
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono tabular-nums">
-                              <span
-                                className={
-                                  item.entradaItaly
-                                    ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
-                                    : ''
-                                }
-                              >
-                                {t('rdaTracking.italyColon')} {item.entradaItaly || '—'}
-                              </span>
-                              <span
-                                className={
-                                  item.entradaMaputo
-                                    ? 'text-sky-700 dark:text-sky-300 font-semibold'
-                                    : ''
-                                }
-                              >
-                                {t('rdaTracking.maputoColon')} {item.entradaMaputo || '—'}
-                              </span>
-                              <span
-                                className={
-                                  item.entradaPemba
-                                    ? 'text-emerald-700 dark:text-emerald-300 font-semibold'
-                                    : ''
-                                }
-                              >
-                                {t('rdaTracking.pembaColon')} {item.entradaPemba || '—'}
-                              </span>
-                              <span>{t('rdaTracking.etaColon')} {item.prevEntrega || '—'}</span>
-                            </div>
-                          </div>
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 whitespace-nowrap ${itemSt.chipClass}`}
+              {(() => {
+                const groupMaterials = selectedGroup.materialItems || [];
+                const showConsolidatedMaterialsTable =
+                  groupMaterials.length > 1 && groupMaterials.length > selectedGroup.items.length;
+                const totalItemsLabel = showConsolidatedMaterialsTable
+                  ? groupMaterials.length
+                  : selectedGroup.itemCount;
+
+                return (
+                  <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                    <h3 className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 text-amber-500" />
+                      <span>
+                        {t('rdaTracking.rdaItems')} {selectedGroup.rdaNo} ({totalItemsLabel})
+                      </span>
+                    </h3>
+
+                    {/* Tracking Rows Selector (with Description & Part Number) */}
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                      {selectedGroup.items.map((item, idx) => {
+                        const isSelected = item.rowKey === activeItem.rowKey;
+                        const itemOrigin =
+                          cleanTrackingText(item.purchaseSite) ||
+                          cleanTrackingText(selectedGroup.purchaseSite);
+                        const itemDestination = resolveRdaDestination(
+                          item.rdaNo || selectedGroup.rdaNo,
+                          item.warehouseId
+                        );
+                        const itemDesc = cleanTrackingText(item.description);
+                        const itemPartNumber = cleanTrackingText(item.partNumber);
+                        const itemComputed = computeRdaTrackingStatus(
+                          {
+                            status: item.status || selectedGroup.status,
+                            poNo: item.poNo || selectedGroup.poNo,
+                            poDate: item.poDate || selectedGroup.poDate,
+                            prevEntrega: item.prevEntrega || selectedGroup.prevEntrega,
+                            entradaPemba: item.entradaPemba,
+                            prevVencida: item.prevVencida,
+                          },
+                          t
+                        );
+                        return (
+                          <button
+                            key={item.rowKey}
+                            type="button"
+                            onClick={() => setSelectedRowKey(item.rowKey)}
+                            className={`w-full text-left p-3.5 transition cursor-pointer ${
+                              isSelected
+                                ? 'bg-slate-50 dark:bg-slate-800/60'
+                                : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
                           >
-                            {itemSt.label}
-                          </span>
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-baseline gap-2 flex-wrap">
+                                  <span className="font-mono text-slate-400 dark:text-slate-500 shrink-0">
+                                    #{idx + 1} {t('rdaTracking.lineParenPrefix')}
+                                    {item.rowNumber})
+                                  </span>
+                                  <span className="break-words">
+                                    {itemDesc || t('common.noDescription')}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {t('table.partNumber')}:{' '}
+                                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                      {itemPartNumber || '—'}
+                                    </span>
+                                  </span>
+                                  {item.qtdRequested ? (
+                                    <>
+                                      <span className="text-slate-300 dark:text-slate-700">·</span>
+                                      <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                                        {t('table.quantity')}: {item.qtdRequested} {item.unitM || ''}
+                                      </span>
+                                    </>
+                                  ) : null}
+                                  {((item.totalPriceMzn || 0) > 0 || (item.totalPriceEur || 0) > 0) ? (
+                                    <>
+                                      <span className="text-slate-300 dark:text-slate-700">·</span>
+                                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                                        {formatRdaCurrencyValue(item.totalPriceMzn, item.totalPriceEur)}
+                                      </span>
+                                    </>
+                                  ) : null}
+                                </div>
+                                <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                  <span className="font-medium">
+                                    {itemOrigin || t('rdaTracking.originNotSpecified')}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-400">
+                                    →
+                                  </span>
+                                  <span className="font-medium">{itemDestination}</span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono tabular-nums">
+                                  <span>PO: {cleanTrackingText(item.poNo) || '—'}</span>
+                                  <span>
+                                    {t('rdaTracking.pembaEntryLabel')}:{' '}
+                                    {formatDateDDMMYYYY(item.entradaPemba)}
+                                  </span>
+                                  <span>
+                                    {t('rdaTracking.expectedDeliveryLabel')}:{' '}
+                                    {formatDateDDMMYYYY(item.prevEntrega)}
+                                  </span>
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[11px] font-semibold shrink-0 whitespace-nowrap ${itemComputed.toneClass}`}
+                              >
+                                {itemComputed.label}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Complete Material Lines from RDA Sheet when one tracking row covers multiple material items */}
+                    {showConsolidatedMaterialsTable && (
+                      <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                                <th className="py-2 px-3 w-10">#</th>
+                                <th className="py-2 px-3">{t('table.description')}</th>
+                                <th className="py-2 px-3 whitespace-nowrap">{t('table.partNumber')}</th>
+                                <th className="py-2 px-3 whitespace-nowrap text-right">
+                                  {t('table.quantity')}
+                                </th>
+                                <th className="py-2 px-3 whitespace-nowrap text-right">
+                                  {t('rdaTracking.rdaValueLabel')}
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                              {groupMaterials.map((mat, mIdx) => (
+                                <tr
+                                  key={`${selectedGroup.rdaNo}-mat-${mIdx}`}
+                                  className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                                >
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums align-top">
+                                    {mIdx + 1}
+                                  </td>
+                                  <td className="py-2 px-3 font-medium text-slate-900 dark:text-slate-100 break-words align-top">
+                                    {cleanTrackingText(mat.description) || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap align-top">
+                                    {cleanTrackingText(mat.partNumber) || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-400 text-right whitespace-nowrap tabular-nums align-top">
+                                    {mat.qtdRequested !== undefined && String(mat.qtdRequested).trim() !== ''
+                                      ? `${mat.qtdRequested}${mat.unitM ? ` ${mat.unitM}` : ''}`
+                                      : '—'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-700 dark:text-slate-300 text-right whitespace-nowrap tabular-nums align-top">
+                                    {formatRdaCurrencyValue(mat.totalPriceMzn, mat.totalPriceEur)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
                         </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               </div>
             </div>
           </div>,
