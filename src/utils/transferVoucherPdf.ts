@@ -62,7 +62,7 @@ const VOUCHER_COPY: Record<Language, TransferVoucherCopy> = {
     sigReceive: 'Recebe (nome e assinatura)',
     traceabilityNote:
       'O responsável que recebe deve dar a entrada no seu armazém com estes códigos, quantidades e custos para manter a rastreabilidade. Custo valorizado com o método de custeio do armazém de origem (€).',
-    footerBrand: 'RENCO FLOTAS',
+    footerBrand: 'RENCO STOCK',
     footerGeneratedOn: 'Gerado em',
   },
   es: {
@@ -92,7 +92,7 @@ const VOUCHER_COPY: Record<Language, TransferVoucherCopy> = {
     sigReceive: 'Recibe (nombre y firma)',
     traceabilityNote:
       'El responsable que recibe debe dar la entrada en su almacén con estos códigos, cantidades y costos para mantener la trazabilidad. Costo valorado con el método de costeo del almacén de origen (€).',
-    footerBrand: 'RENCO FLOTAS',
+    footerBrand: 'RENCO STOCK',
     footerGeneratedOn: 'Generado el',
   },
   en: {
@@ -122,7 +122,7 @@ const VOUCHER_COPY: Record<Language, TransferVoucherCopy> = {
     sigReceive: 'Received by (name & signature)',
     traceabilityNote:
       'The receiving supervisor must register the stock entry in their warehouse using these exact codes, quantities, and costs to preserve full traceability. Cost valued using the origin warehouse costing method (€).',
-    footerBrand: 'RENCO FLOTAS',
+    footerBrand: 'RENCO STOCK',
     footerGeneratedOn: 'Generated on',
   },
   it: {
@@ -152,7 +152,7 @@ const VOUCHER_COPY: Record<Language, TransferVoucherCopy> = {
     sigReceive: 'Riceve (nome e firma)',
     traceabilityNote:
       'Il responsabile che riceve deve registrare il carico nel proprio magazzino con questi codici, quantità e costi per mantenere la tracciabilità. Costo valorizzato con il metodo di costo del magazzino di origine (€).',
-    footerBrand: 'RENCO FLOTAS',
+    footerBrand: 'RENCO STOCK',
     footerGeneratedOn: 'Generato il',
   },
 };
