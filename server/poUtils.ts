@@ -161,11 +161,12 @@ export function extractRdaRefsFromText(text: string): ParsedRdaRef[] {
     });
   };
 
-  // Pattern 1: explicit prefix PB / AF / MP with optional RDA prefix (supports RDA_PB0504, RDA-PB 504, PB0504, PB504)
-  const prefixedRe = /(?:^|[^A-Z0-9])(?:RDA[\s_\-./#:]*)?(PB|AF|MP)[\s_\-./]*0*(\d{1,6})(?![0-9])/gi;
+  // Pattern 1: explicit prefix PB / AF / MP with optional RDA prefix (supports RDA_PB0504, RDA-PB 504, PB0504, PB504, and OCR RDA_PBO483)
+  const prefixedRe = /(?:^|[^A-Z0-9])(?:RDA[\s_\-./#:]*)?(PB|AF|MP)[\s_\-./]*([0O]*\d{1,6})(?![0-9])/gi;
   let m: RegExpExecArray | null;
   while ((m = prefixedRe.exec(src)) !== null) {
-    pushRef(m[0].replace(/^[^A-Z0-9]+/, ''), m[1].toUpperCase(), m[2]);
+    const fixedDigits = m[2].replace(/O/gi, '0');
+    pushRef(m[0].replace(/^[^A-Z0-9]+/, ''), m[1].toUpperCase(), fixedDigits);
   }
 
   // Pattern 2: "RDA 504" without PB/AF/MP prefix (infer warehouse if PEMBA/AFUNGI/MAPUTO is nearby)
@@ -227,7 +228,9 @@ function normAlnum(s: string): string {
 
 function extractProjectDigits(s: string): string {
   const m = String(s || '').match(/\d{3,6}/);
-  return m ? m[0] : normAlnum(s);
+  if (!m) return normAlnum(s);
+  const n = parseInt(m[0], 10);
+  return Number.isFinite(n) && n > 0 ? String(n) : m[0];
 }
 
 function tokenizeDescription(s: string): Set<string> {

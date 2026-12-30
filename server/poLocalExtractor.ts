@@ -5,6 +5,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import { promisify } from 'util';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import sharp from 'sharp';
 import { createWorker } from 'tesseract.js';
 import type {
   PoCurrency,
@@ -21,8 +22,8 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const MAX_PAGES_TO_PROCESS = 25;
-const MAX_OCR_PAGES = 10;
+const MAX_PAGES_TO_PROCESS = 30;
+const MAX_OCR_PAGES = 16;
 const OCR_WAVE_1_LIMIT = 4;
 const PDFJS_PAGE_BATCH_SIZE = 6;
 const OCR_IDLE_TERMINATE_MS = 5 * 60 * 1000;
@@ -109,6 +110,7 @@ interface PageExtractedText {
   lines: string[];
   rawText: string;
   source: 'TEXT' | 'OCR';
+  tokens?: PositionedTextToken[];
 }
 
 function reconstructLinesFromTokens(tokens: PositionedTextToken[]): string[] {
@@ -158,6 +160,124 @@ function reconstructLinesFromTokens(tokens: PositionedTextToken[]): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Scores whether a PDF page is the actual RENCOTEK Purchase Order page
+ * (as opposed to General Terms & Conditions, Quotations, RDAs, Certificates, or Emails).
+ */
+function scoreRencotekPoPage(rawText: string): {
+  score: number;
+  isRencotekPo: boolean;
+  hasPoHeaderBlock: boolean;
+  hasItemsTable: boolean;
+  pageFrac: { current: number; total: number } | null;
+} {
+  const u = String(rawText || '').toUpperCase();
+  if (!u.trim()) {
+    return { score: 0, isRencotekPo: false, hasPoHeaderBlock: false, hasItemsTable: false, pageFrac: null };
+  }
+
+  let score = 0;
+
+  const hasPoNumLabel = /PURCHASE\s+ORDER[\s\S]{0,40}\bNUMBER\b/.test(u) || /\b\d{5,10}\s*\/\s*[A-Z]{1,4}\s*\/\s*\d{1,3}\b/.test(u);
+  const hasPoDateLabel = /PURCHASE\s+ORDER[\s\S]{0,40}\bDATE\b/.test(u);
+  const hasXmlCode = /\bXML\s+CODE\b/.test(u);
+  const hasDeliveryPlace = /\bDELIVERY\s+PLACE\b/.test(u);
+  const hasRencotek = /\bRENCOTE?K\b/.test(u);
+  const hasPaymentOrTerms = /\bPAYMENT\s+TERMS\b/.test(u) || /\bQUOTATION\s+REFERENCE\b/.test(u) || /\bINCOTERMS\b/.test(u);
+  const hasWarrantyJobPackage = /\bWARRANTY\b/.test(u) && (/\bJOB\b/.test(u) || /\bPACKAGE\b/.test(u));
+
+  const hasTagIdHeader = /\bTAG\s*\/?\s*[I1L|]D\b/.test(u) || /\bPART\s*NUMBER\b[\s\S]{0,60}\b(?:QTY|UM|DESCRIPTION|UNIT\s*PRICE|DELIVERY\s*DATE)\b/.test(u);
+  const hasDiscPrice = /\bDISC\.?\s*PRICE\b/.test(u);
+  const hasRencotekItemSignals =
+    /\bRDA[\s_]*(?:PB|AF|MP)\d{2,6}\b/.test(u) ||
+    /\bPURCHASE\s+SCOPE\s*:/i.test(u) ||
+    /\bCATEGORY\s*:\s*SPARE[_\s]?PARTS\b/i.test(u) ||
+    /\bPICK[\s-]*UP\b[\s\S]{0,40}\bPURCHASE\b/.test(u) ||
+    /\b[I1L]0\d{5,7}\s*[-–]\s*\d{2,4}[A-Z0-9]*\b/.test(u);
+
+  const hasPoHeaderBlock = hasPoNumLabel || (hasXmlCode && hasDeliveryPlace) || (hasPoDateLabel && hasDeliveryPlace);
+  const hasItemsTable = hasTagIdHeader || (hasDiscPrice && hasRencotekItemSignals) || (hasRencotek && hasRencotekItemSignals);
+
+  if (hasPoNumLabel) score += 6;
+  if (hasPoDateLabel) score += 2;
+  if (hasXmlCode) score += 3;
+  if (hasDeliveryPlace) score += 3;
+  if (hasRencotek) score += 2;
+  if (hasPaymentOrTerms) score += 2;
+  if (hasWarrantyJobPackage) score += 2;
+  if (hasTagIdHeader) score += 5;
+  if (hasDiscPrice) score += 3;
+  if (hasRencotekItemSignals) score += 4;
+
+  // Penalize legal Terms & Conditions pages when they lack actual PO table/header markers
+  const legalHits = (
+    u.match(
+      /\b(GENERAL\s+CONDITIONS|TERMS\s+AND\s+CONDITIONS|CONDITIONS\s+OF\s+PURCHASE|FORCE\s+MAJEURE|INDEMNITY|JURISDICTION|ARBITRATION|CONFIDENTIALITY|LIQUIDATED\s+DAMAGES|TERMINATION|CONDI[ÇC][ÕO]ES\s+GERAIS|ARTIGO\s+\d+|CLAUSE\s+\d+)\b/g
+    ) || []
+  ).length;
+  if (legalHits >= 2 && !hasPoNumLabel && !hasTagIdHeader && !hasRencotekItemSignals) {
+    score -= 8;
+  }
+
+  // Penalize standalone quotations / proformas (note: RENCOTEK PO has "QUOTATION REFERENCE :", so ignore that label)
+  const uWithoutQuotRef = u.replace(/QUOTATION\s+REFERENCE/g, '');
+  if (/\b(QUOTATION|PROFORMA|PRO-FORMA|COTA[ÇC][ÃA]O|OR[ÇC]AMENTO|PREVENTIVO)\b/.test(uWithoutQuotRef) && !hasPoHeaderBlock && !hasTagIdHeader) {
+    score -= 6;
+  }
+
+  // Penalize standalone RDA forms
+  if (/\b(REQUISI[ÇC][ÃA]O\s+DE\s+ARTIGO|PURCHASE\s+REQUISITION|FORMUL[ÁA]RIO\s+RDA)\b/.test(u) && !hasPoHeaderBlock && !hasTagIdHeader) {
+    score -= 6;
+  }
+
+  let pageFrac: { current: number; total: number } | null = null;
+  const pagMatch = u.match(/\bPAG\.?\s*(\d{1,2})\s*[\/|]\s*(\d{1,2})\b/);
+  if (pagMatch) {
+    const current = Number(pagMatch[1]);
+    const total = Number(pagMatch[2]);
+    if (Number.isFinite(current) && Number.isFinite(total) && current >= 1 && total >= current) {
+      pageFrac = { current, total };
+    }
+  }
+
+  const isRencotekPo =
+    score >= 7 ||
+    (hasPoNumLabel && (hasDeliveryPlace || hasXmlCode || hasRencotek || hasTagIdHeader)) ||
+    (hasTagIdHeader && (hasRencotek || hasDiscPrice || hasRencotekItemSignals));
+
+  return { score, isRencotekPo, hasPoHeaderBlock, hasItemsTable, pageFrac };
+}
+
+function classifyPage(text: string): { isPo: boolean; isRencotekPo: boolean; isQuotation: boolean; isRda: boolean } {
+  const rencotek = scoreRencotekPoPage(text);
+  if (rencotek.isRencotekPo) {
+    return { isPo: true, isRencotekPo: true, isQuotation: false, isRda: false };
+  }
+
+  const u = text.toUpperCase().replace(/QUOTATION\s+REFERENCE/g, '');
+  const isLegalTc =
+    /\b(GENERAL\s+CONDITIONS|TERMS\s+AND\s+CONDITIONS|CONDITIONS\s+OF\s+PURCHASE|FORCE\s+MAJEURE|JURISDICTION|CONDI[ÇC][ÕO]ES\s+GERAIS)\b/.test(
+      u
+    ) && !/\b(TAG\s*\/?\s*ID|QTY\.?|UNIT\s*PRICE|DISC\.?\s*PRICE)\b/.test(u);
+
+  const isQuotation =
+    /\b(QUOTATION|PROFORMA|PRO-FORMA|COTA[ÇC][ÃA]O|OR[ÇC]AMENTO|PREVENTIVO)\b/.test(u);
+  const isRda =
+    /\b(REQUISI[ÇC][ÃA]O\s+DE\s+ARTIGO|PURCHASE\s+REQUISITION|FORMUL[ÁA]RIO\s+RDA|SOLICITA[ÇC][ÃA]O\s+DE\s+COMPRA)\b/.test(
+      u
+    );
+
+  const isPo =
+    !isLegalTc &&
+    !isQuotation &&
+    !isRda &&
+    /\b(PURCHASE\s+ORDER\s*(?:NUMBER|NO\.?|N[º°]|#)|ORDEM\s+DE\s+COMPRA|PEDIDO\s+DE\s+COMPRA|ORDINE\s+DI\s+ACQUISTO)\b/.test(
+      u
+    );
+
+  return { isPo, isRencotekPo: false, isQuotation, isRda };
+}
+
 function groupContiguousPages(pageNumbers: number[]): Array<{ start: number; end: number }> {
   if (pageNumbers.length === 0) return [];
   const sorted = [...new Set(pageNumbers)].sort((a, b) => a - b);
@@ -195,7 +315,7 @@ async function renderContiguousRangeWithGhostscript(
         '-dBATCH',
         '-q',
         '-sDEVICE=pnggray',
-        '-r145',
+        '-r165',
         `-dNumRenderingThreads=${cpuThreads}`,
         '-dGraphicsAlphaBits=1',
         '-dTextAlphaBits=1',
@@ -221,6 +341,25 @@ async function renderContiguousRangeWithGhostscript(
   return renderedMap;
 }
 
+async function preprocessImageForOcr(pngPath: string): Promise<Buffer> {
+  const raw = await fs.promises.readFile(pngPath);
+  try {
+    const img = sharp(raw);
+    const meta = await img.metadata();
+    const width = meta.width || 0;
+    let pipeline = img.grayscale();
+    if (width > 0 && width < 1800) {
+      pipeline = pipeline.resize({
+        width: Math.min(2400, Math.round(width * 1.8)),
+        kernel: 'lanczos3',
+      });
+    }
+    return await pipeline.normalize().sharpen().png().toBuffer();
+  } catch {
+    return raw;
+  }
+}
+
 async function runOcrBatchOnPages(
   tmpPdf: string,
   tmpDir: string,
@@ -234,7 +373,6 @@ async function runOcrBatchOnPages(
   const ranges = groupContiguousPages(targetPages);
   const renderedPages = new Map<number, string>();
 
-  // Render contiguous page blocks in a single Ghostscript call each
   await Promise.all(
     ranges.map(async (r, rIdx) => {
       const blockMap = await renderContiguousRangeWithGhostscript(
@@ -250,15 +388,14 @@ async function runOcrBatchOnPages(
     })
   );
 
-  // Run Tesseract OCR across all rendered pages in parallel via warm scheduler
   await Promise.all(
     targetPages.map(async (pageNo) => {
       const pngPath = renderedPages.get(pageNo);
       if (!pngPath) return;
 
       try {
-        const pngBuffer = await fs.promises.readFile(pngPath);
-        const res = await scheduler.addJob('recognize', pngBuffer);
+        const procBuffer = await preprocessImageForOcr(pngPath);
+        const res = await scheduler.addJob('recognize', procBuffer);
         const ocrText = String(res?.data?.text || '').trim();
         const ocrLines = ocrText
           .split(/\r?\n/)
@@ -281,29 +418,50 @@ async function runOcrBatchOnPages(
   );
 }
 
-function shouldSkipRemainingOcrWave(pages: PageExtractedText[], processedUpToPage: number): boolean {
-  const checkedPages = pages.filter((p) => p.pageNumber <= processedUpToPage && p.rawText.trim().length > 0);
-  if (checkedPages.length === 0) return false;
-
-  const poPages = checkedPages.filter((p) => classifyPage(p.rawText).isPo);
+function hasCompleteRencotekPoCaptured(pages: PageExtractedText[], pendingPages: number[]): boolean {
+  const poPages = pages.filter((p) => p && p.rawText.trim() && scoreRencotekPoPage(p.rawText).isRencotekPo);
   if (poPages.length === 0) return false;
 
-  const poText = poPages.map((p) => p.rawText).join('\n');
-  const hasTotals = /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL)\b/i.test(
-    poText
-  );
-  const hasPoNum = /\b(PO[\-_\/]?\d{3,10}|PURCHASE\s+ORDER|ORDEM\s+DE\s+COMPRA)\b/i.test(poText);
   const poLines = poPages.flatMap((p) => p.lines);
+  const header = extractRencotekHeader(poPages);
   const items = parsePoItemsFromLines(poLines, {
-    project: '',
+    project: header.project,
     assetNo: '',
     equipment: '',
     deliveryDate: '',
   });
 
-  // If we already captured PO number, line items, and totals within the first wave,
-  // trailing pages (typically Terms & Conditions / certificates) do not need heavy OCR.
-  return hasPoNum && items.length > 0 && hasTotals;
+  if (!header.poNo || items.length === 0) return false;
+
+  // Check if any detected PO page says it starts/continues on an un-OCR'd adjacent page
+  const firstPoPageNum = poPages[0].pageNumber;
+  const lastPoPageNum = poPages[poPages.length - 1].pageNumber;
+  const firstSig = scoreRencotekPoPage(poPages[0].rawText);
+
+  // If the first detected PO page has the full header block (PURCHASE ORDER NUMBER + SUPPLIER)
+  // AND there are no un-OCR'd pages strictly between detected PO pages, check if a trailing continuation could exist
+  const hasGapBetweenPoPages = pendingPages.some((p) => p > firstPoPageNum && p < lastPoPageNum);
+  if (hasGapBetweenPoPages) return false;
+
+  // If the last PO page indicates "PAG. X / X" (or X == total) and we have the PO header block, we're done!
+  const lastSig = scoreRencotekPoPage(poPages[poPages.length - 1].rawText);
+  if (firstSig.hasPoHeaderBlock && lastSig.pageFrac && lastSig.pageFrac.current === lastSig.pageFrac.total) {
+    return true;
+  }
+
+  // If there are no pending pages immediately after lastPoPageNum (e.g. lastPoPageNum is the last page of the PDF)
+  // and firstSig already has the full PO header block, we have the complete PO!
+  const hasNextPending = pendingPages.some((p) => p === lastPoPageNum + 1);
+  if (firstSig.hasPoHeaderBlock && !hasNextPending) {
+    return true;
+  }
+
+  // Also stop if totals are already present on the captured PO pages
+  const poText = poPages.map((p) => p.rawText).join('\n');
+  const hasTotals = /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL)\b/i.test(
+    poText
+  );
+  return firstSig.hasPoHeaderBlock && hasTotals;
 }
 
 async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[]> {
@@ -351,6 +509,7 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
             lines,
             rawText,
             source: 'TEXT',
+            tokens,
           };
 
           if (alphaCount < 30) {
@@ -371,11 +530,31 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
 
   ocrNeededPages.sort((a, b) => a - b);
 
-  // Local OCR fallback for scanned / image pages (Single-pass Ghostscript pnggray + Warm Parallel Tesseract Pool)
+  // If text-layer pages already captured the complete RENCOTEK PO, skip OCR on image-only pages (signatures/T&Cs)
+  if (ocrNeededPages.length > 0 && hasCompleteRencotekPoCaptured(pages, ocrNeededPages)) {
+    return pages.filter(Boolean);
+  }
+
+  // Local OCR fallback for scanned / image pages
   if (ocrNeededPages.length > 0) {
     const cappedOcrPages = ocrNeededPages.slice(0, MAX_OCR_PAGES);
-    const wave1Pages = cappedOcrPages.slice(0, OCR_WAVE_1_LIMIT);
-    const wave2Pages = cappedOcrPages.slice(OCR_WAVE_1_LIMIT);
+    let wave1Pages: number[];
+    let remainingPages: number[];
+
+    if (cappedOcrPages.length <= OCR_WAVE_1_LIMIT) {
+      wave1Pages = [...cappedOcrPages];
+      remainingPages = [];
+    } else {
+      // Probe BOTH start (p1, p2) AND end (last-1, last) because RENCOTEK POs are often at the end (e.g. PAG. 4/4) or start!
+      const probeSet = new Set<number>([
+        cappedOcrPages[0],
+        cappedOcrPages[1],
+        cappedOcrPages[cappedOcrPages.length - 2],
+        cappedOcrPages[cappedOcrPages.length - 1],
+      ]);
+      wave1Pages = [...probeSet].sort((a, b) => a - b);
+      remainingPages = cappedOcrPages.filter((p) => !probeSet.has(p));
+    }
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'renco_po_ocr_'));
     const tmpPdf = path.join(tmpDir, 'input.pdf');
@@ -387,11 +566,30 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
 
       await runOcrBatchOnPages(tmpPdf, tmpDir, wave1Pages, scheduler, pages, 'w1');
 
-      if (wave2Pages.length > 0) {
-        const lastWave1Page = wave1Pages[wave1Pages.length - 1] || 0;
-        if (!shouldSkipRemainingOcrWave(pages, lastWave1Page)) {
-          await runOcrBatchOnPages(tmpPdf, tmpDir, wave2Pages, scheduler, pages, 'w2');
+      let waveIdx = 2;
+      while (remainingPages.length > 0 && !hasCompleteRencotekPoCaptured(pages, remainingPages)) {
+        // Prioritize pages adjacent to any already-detected PO page
+        const poPageNums = pages
+          .filter((p) => p && scoreRencotekPoPage(p.rawText).isRencotekPo)
+          .map((p) => p.pageNumber);
+
+        let nextBatch: number[];
+        if (poPageNums.length > 0) {
+          const sortedByProximity = [...remainingPages].sort((a, b) => {
+            const distA = Math.min(...poPageNums.map((pn) => Math.abs(pn - a)));
+            const distB = Math.min(...poPageNums.map((pn) => Math.abs(pn - b)));
+            return distA - distB || b - a;
+          });
+          nextBatch = sortedByProximity.slice(0, OCR_WAVE_1_LIMIT).sort((a, b) => a - b);
+        } else {
+          // Work backwards from end (since T&Cs are usually pages 1..3 and PO is last)
+          nextBatch = remainingPages.slice(-OCR_WAVE_1_LIMIT);
         }
+
+        const picked = new Set(nextBatch);
+        remainingPages = remainingPages.filter((p) => !picked.has(p));
+        await runOcrBatchOnPages(tmpPdf, tmpDir, nextBatch, scheduler, pages, `w${waveIdx}`);
+        waveIdx += 1;
       }
     } catch (err) {
       console.warn('[PO Local OCR] Fallback warning:', err);
@@ -405,27 +603,12 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
   return pages.filter(Boolean);
 }
 
-function classifyPage(text: string): { isPo: boolean; isQuotation: boolean; isRda: boolean } {
-  const u = text.toUpperCase();
-  const isPo =
-    /\b(PURCHASE\s+ORDER|ORDEM\s+DE\s+COMPRA|PEDIDO\s+DE\s+COMPRA|PO\s*(?:N[º°O.]|#|:)|ORDINE\s+DI\s+ACQUISTO)\b/.test(
-      u
-    );
-  const isQuotation =
-    /\b(QUOTATION|PROFORMA|PRO-FORMA|COTA[ÇC][ÃA]O|OR[ÇC]AMENTO|PREVENTIVO)\b/.test(u);
-  const isRda =
-    /\b(REQUISI[ÇC][ÃA]O\s+DE\s+ARTIGO|PURCHASE\s+REQUISITION|FORMUL[ÁA]RIO\s+RDA|SOLICITA[ÇC][ÃA]O\s+DE\s+COMPRA)\b/.test(
-      u
-    );
-  return { isPo, isQuotation, isRda };
-}
-
 function extractFirstMatch(lines: string[], patterns: RegExp[]): string {
   for (const line of lines) {
     for (const re of patterns) {
       const m = line.match(re);
       if (m && m[1]) {
-        const val = m[1].trim().replace(/^[:\-#\s]+|[,;\s]+$/g, '');
+        const val = m[1].trim().replace(/^[:;\-#\s]+|[,;\s]+$/g, '');
         if (val) return val;
       }
     }
@@ -436,13 +619,18 @@ function extractFirstMatch(lines: string[], patterns: RegExp[]): string {
 function extractDateNearLabel(lines: string[], labelRe: RegExp): string {
   for (let i = 0; i < lines.length; i++) {
     if (!labelRe.test(lines[i])) continue;
-    const windowText = `${lines[i]} ${lines[i + 1] || ''}`;
+    const windowText = `${lines[i]} ${lines[i + 1] || ''} ${lines[i + 2] || ''}`;
     const dateMatch = windowText.match(
       /(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}|\d{4}[\/.\-]\d{1,2}[\/.\-]\d{1,2}|\d{1,2}\s+(?:JAN|FEB|FEV|MAR|APR|ABR|MAY|MAI|JUN|JUL|AUG|AGO|SEP|SET|OCT|OUT|NOV|DEC|DEZ)[A-Z]*[\s,\-]+\d{2,4})/i
     );
     if (dateMatch && dateMatch[1]) {
       const norm = normalizeDateDDMMYYYY(dateMatch[1]);
       if (norm) return norm;
+    }
+    // Fallback for low-res OCR dropping slashes on DDMMYYYY (e.g. 18122026)
+    const compactMatch = windowText.match(/\b(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(20[2-3]\d)\b/);
+    if (compactMatch) {
+      return `${compactMatch[1]}/${compactMatch[2]}/${compactMatch[3]}`;
     }
   }
   return '';
@@ -455,7 +643,6 @@ function extractLabeledAmount(lines: string[], labelRe: RegExp): { amount: numbe
     const rateMatch = line.match(/(\d{1,2}(?:[.,]\d{1,2})?)\s*%/);
     const rate = rateMatch ? parseLocalizedNumber(rateMatch[1]) : null;
 
-    // Look for numeric money tokens on this line (take the rightmost monetary value)
     const strippedLine = rateMatch ? line.replace(rateMatch[0], ' ') : line;
     const nums = strippedLine.match(/-?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{1,4})|-?\d+(?:[.,]\d{1,4})/g);
     if (nums && nums.length > 0) {
@@ -469,13 +656,21 @@ function extractLabeledAmount(lines: string[], labelRe: RegExp): { amount: numbe
 }
 
 function detectCurrencyFromLines(lines: string[]): PoCurrency {
+  // Prefer explicit CURRENCY header box first
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bCURRENCY\b/i.test(lines[i])) {
+      const windowText = `${lines[i]} ${lines[i + 1] || ''} ${lines[i + 2] || ''}`.toUpperCase();
+      if (/\b(MZN|MTN|METICAL|METICAIS)\b/.test(windowText)) return 'MZN';
+      if (/\b(EUR|EURO|EUROS)\b|€/.test(windowText)) return 'EUR';
+    }
+  }
+
   const joined = lines.join(' ').toUpperCase();
-  const hasMzn = /\b(MZN|MT|MTN|METICAIS|METICAL)\b/.test(joined);
+  const hasMzn = /\b(MZN|MTN|METICAIS|METICAL)\b/.test(joined);
   const hasEur = /\b(EUR|EURO|EUROS)\b|€/.test(joined);
   if (hasMzn && !hasEur) return 'MZN';
   if (hasEur && !hasMzn) return 'EUR';
   if (hasMzn && hasEur) {
-    // Count occurrences on PO lines
     const mznCount = (joined.match(/\b(MZN|MTN|METICAIS)\b/g) || []).length;
     const eurCount = (joined.match(/\b(EUR|EURO|EUROS)\b|€/g) || []).length;
     return eurCount > mznCount ? 'EUR' : 'MZN';
@@ -483,28 +678,95 @@ function detectCurrencyFromLines(lines: string[]): PoCurrency {
   return '';
 }
 
-function extractSupplierName(lines: string[]): string {
-  const labeled = extractFirstMatch(lines, [
-    /(?:SUPPLIER|VENDOR|FORNECEDOR|FORNITORE|EMITENTE|ISSUER)\s*(?:NAME|NOME)?\s*[:\-]\s*(.+)$/i,
-  ]);
-  if (labeled && labeled.length >= 2) {
-    return labeled.split(/\s{2,}|\bNUIT\b|\bNIF\b|\bVAT\b/i)[0].trim();
+function stripDeliveryPlaceRightColumn(line: string): string {
+  // Remove right-column DELIVERY PLACE / RENCOTEK text that sits alongside SUPPLIER on the same horizontal row
+  let s = String(line || '');
+  s = s.split(/\bDELIVERY\s*PLACE\b/i)[0];
+  s = s.split(/\bRENCOTE?K\s+LDA\b/i)[0];
+  s = s.split(/\bESTRADA\s+NACIONAL\s+N\.?\s*106\b/i)[0];
+  s = s.split(/\(\s*5745553\s*\)/i)[0];
+  s = s.replace(/\s{2,}(?:PEMBA|MO[ÇC]AMBIQUE)\s*$/i, '');
+  return s.trim();
+}
+
+function extractSupplierFromTokens(pages: PageExtractedText[]): string {
+  for (const p of pages) {
+    if (!p.tokens || p.tokens.length === 0) continue;
+    const supplierTok = p.tokens.find((t) => /\bSUPPLIER\b/i.test(t.str));
+    if (!supplierTok) continue;
+    const deliveryTok = p.tokens.find((t) => /\bDELIVERY\b/i.test(t.str) && t.x > supplierTok.x + 80);
+    const maxX = deliveryTok ? deliveryTok.x - 15 : supplierTok.x + 240;
+
+    // Collect tokens directly below SUPPLIER: down to VAT / PURCHASE ORDER (around supplierTok.y - 120)
+    const blockTokens = p.tokens.filter(
+      (t) =>
+        t.x >= supplierTok.x - 15 &&
+        t.x < maxX &&
+        t.y <= supplierTok.y + 3 &&
+        t.y >= supplierTok.y - 130
+    );
+    const blockLines = reconstructLinesFromTokens(blockTokens);
+    for (const line of blockLines) {
+      if (/\bSUPPLIER\b/i.test(line)) {
+        const after = line.replace(/^.*\bSUPPLIER\b\s*[:;\-]?\s*/i, '').replace(/^\(\s*\d+\s*\)\s*/, '').trim();
+        if (after.length >= 4 && !/^\(\d+\)$/.test(after) && /[A-Za-z]{3,}/.test(after)) {
+          return after;
+        }
+        continue;
+      }
+      if (/^(?:VAT|NUIT|NIF|TEL|FAX|PURCHASE\s+ORDER)/i.test(line)) break;
+      const clean = line.replace(/^\(\s*\d+\s*\)\s*/, '').trim();
+      if (clean.length >= 4 && /[A-Za-z]{3,}/.test(clean) && !/\bRENCO/i.test(clean)) {
+        return clean;
+      }
+    }
   }
+  return '';
+}
+
+function extractSupplierName(lines: string[], pages: PageExtractedText[]): string {
+  const fromTokens = extractSupplierFromTokens(pages);
+  if (fromTokens) return fromTokens;
 
   for (let i = 0; i < lines.length; i++) {
-    if (/^(?:SUPPLIER|VENDOR|FORNECEDOR|FORNITORE|TO|DE|FROM)\s*[:\-]?\s*$/i.test(lines[i]) && lines[i + 1]) {
-      const next = lines[i + 1].trim();
-      if (next && !/^(?:RENCO|NUIT|NIF|DATA|DATE|PO\b)/i.test(next)) {
-        return next;
+    if (!/\bSUPPLIER\b|\bFORNECEDOR\b|\bVENDOR\b/i.test(lines[i])) continue;
+
+    // Look at the left column on the SUPPLIER line itself first
+    const leftSameLine = stripDeliveryPlaceRightColumn(lines[i])
+      .replace(/^.*\b(?:SUPPLIER|VENDOR|FORNECEDOR)\b\s*[:;\-]?\s*/i, '')
+      .replace(/^\(\s*\d+\s*\)\s*/g, '')
+      .trim();
+
+    // Ignore OCR noise on the SUPPLIER : (10510842) line like "cosy", "srs", "(10510842)"
+    if (
+      leftSameLine.length >= 6 &&
+      !/^\(?\d+\)?$/.test(leftSameLine) &&
+      !/^(?:cosy|srs|name|nome)$/i.test(leftSameLine) &&
+      (/[A-ZÀ-Ÿ]{3,}/.test(leftSameLine) || /\b(LDA|LIMITADA|S\.A|LTDA|UNIPESSOAL)\b/i.test(leftSameLine))
+    ) {
+      return leftSameLine.split(/\bNUIT\b|\bNIF\b|\bVAT\b/i)[0].trim();
+    }
+
+    // Read the next 1..4 lines (left column) below SUPPLIER : (code)
+    for (let j = i + 1; j <= Math.min(lines.length - 1, i + 4); j++) {
+      const candidate = stripDeliveryPlaceRightColumn(lines[j])
+        .replace(/^\(\s*\d+\s*\)\s*/g, '')
+        .replace(/^[:;\-|.\s]+/, '')
+        .trim();
+      if (!candidate) continue;
+      if (/^(?:VAT|NUIT|NIF|TEL|FAX|PURCHASE\s+ORDER)/i.test(candidate)) break;
+      if (!/\bRENCO/i.test(candidate) && /[A-Za-zÀ-ÿ]{3,}/.test(candidate)) {
+        return candidate;
       }
     }
   }
 
-  // Fallback: look for legal company suffix not equal to RENCO
-  for (const line of lines.slice(0, 35)) {
+  // Fallback: legal company suffix not equal to RENCO
+  for (const rawLine of lines.slice(0, 35)) {
+    const line = stripDeliveryPlaceRightColumn(rawLine);
     if (
       /\b(LDA|LIMITADA|S\.A\.?|S\.R\.L\.?|S\.P\.A\.?|UNIPESSOAL|LTDA|INC|CORP|GMBH)\b/i.test(line) &&
-      !/\bRENCO\b/i.test(line)
+      !/\bRENCO/i.test(line)
     ) {
       return line.split(/\s{2,}|\bNUIT\b|\bVAT\b/i)[0].trim();
     }
@@ -513,18 +775,138 @@ function extractSupplierName(lines: string[]): string {
   return '';
 }
 
+function extractRencotekPoNumber(lines: string[]): string {
+  const normRencotekPo = (raw: string): string => {
+    const parts = raw.split('/').map((s) => s.trim().toUpperCase());
+    if (parts.length !== 3) return raw.trim().toUpperCase();
+    const num = parts[0].replace(/O/g, '0');
+    const code = parts[1].replace(/0/g, 'O');
+    const rev = parts[2].replace(/[Il|]/g, '1').replace(/O/g, '0');
+    return `${num} / ${code} / ${rev}`;
+  };
+
+  // 1. Multi-line window around PURCHASE ORDER NUMBER (RENCOTEK prints "PURCHASE ORDER" / "NUMBER" / "26003446 / OF / 1")
+  for (let i = 0; i < lines.length; i++) {
+    const win = `${lines[i]} ${lines[i + 1] || ''} ${lines[i + 2] || ''} ${lines[i + 3] || ''}`;
+    if (!/PURCHASE\s+ORDER/i.test(lines[i])) continue;
+
+    // RENCOTEK format: 26003446 / OF / 1 (allowing OCR 0F->OF, I->1, slash->1, or glued cell border letter)
+    const slashPo = win.match(/(\d{6,10}\s*\/\s*[A-Z0]{1,4}\s*\/\s*[0-9Il]{1,3})\b/i);
+    if (slashPo?.[1]) {
+      return normRencotekPo(slashPo[1]);
+    }
+
+    const ocrSlashPo = win.match(/(\d{6,10})\s+[1I|\/]\s*(OF|PO|OC|[A-Z0]{2})\s*[\/|]?\s*([0-9Il]{1,3})\b/i);
+    if (ocrSlashPo?.[1] && ocrSlashPo?.[2] && ocrSlashPo?.[3]) {
+      return normRencotekPo(`${ocrSlashPo[1]} / ${ocrSlashPo[2]} / ${ocrSlashPo[3]}`);
+    }
+
+    const stdPo = win.match(/\b(PO[\-_\/]\d{2,4}[\-_\/]\d{1,6}|PO[\-\s]?\d{4,10})\b/i);
+    if (stdPo?.[1]) {
+      return stdPo[1].trim().toUpperCase();
+    }
+  }
+
+  // 2. Direct pattern anywhere in PO page
+  for (const line of lines) {
+    const m = line.match(/\b(\d{6,10}\s*\/\s*[A-Z0]{1,4}\s*\/\s*[0-9Il]{1,3})\b/i);
+    if (m?.[1]) {
+      return normRencotekPo(m[1]);
+    }
+  }
+
+  // 3. Fallback from XML CODE: 00085OF26003446 (or OCR "000850F 26003446") -> 26003446 / OF / 1
+  for (const line of lines) {
+    const xmlMatch = line.match(/\bXML\s+CODE\s*[:;.\-]?\s*\d{3,5}\s*([A-Z0]{2})\s*(\d{6,10})\b/i);
+    if (xmlMatch?.[1] && xmlMatch?.[2]) {
+      return `${xmlMatch[2]} / ${xmlMatch[1].toUpperCase().replace(/0/g, 'O')} / 1`;
+    }
+  }
+
+  return extractFirstMatch(lines, [
+    /(?:PURCHASE\s+ORDER\s*(?:NO\.?|N[º°]|NUMBER|#)|ORDEM\s+DE\s+COMPRA\s*(?:N[º°]|NO\.?)?|P\.?O\.?\s*(?:NO\.?|N[º°]|NUMBER|#)|N[º°]\s*PO)\s*[:;\-]?\s*([A-Z0-9][A-Z0-9\-\/.]{2,30})/i,
+    /\b(PO[\-_\/]\d{2,4}[\-_\/]\d{1,6})\b/i,
+    /\b(PO[\-\s]?\d{4,10})\b/i,
+  ]);
+}
+
+function extractRencotekHeader(pages: PageExtractedText[]): {
+  poNo: string;
+  poDate: string;
+  supplier: string;
+  nuit: string;
+  buyer: string;
+  currency: PoCurrency;
+  project: string;
+  deliveryDate: string;
+} {
+  const poLines = pages.flatMap((p) => p.lines);
+
+  const poNo = extractRencotekPoNumber(poLines);
+
+  const poDate =
+    extractDateNearLabel(poLines, /(?:PURCHASE\s+ORDER[\s\S]{0,30}\bDATE|PO\s*DATE|DATA\s*(?:DA\s*)?PO|ORDER\s*DATE|ISSUE\s*DATE)\b/i) ||
+    extractDateNearLabel(poLines, /\bDATE\b/i) ||
+    '';
+
+  const supplier = extractSupplierName(poLines, pages);
+
+  // Extract VAT N.: MZ400117454 (handle OCR spaces or pipes inside digits like "MZ4001 |7454")
+  let nuit = '';
+  for (const line of poLines) {
+    const m = line.match(/(?:VAT\s*(?:N\.?|NO\.?|N[º°]|ID)?|NUIT|NIF|P\.?IVA|TAX\s*ID)\s*[:;.\-]*\s*([A-Z0-9|\s]{6,22})/i);
+    if (m?.[1]) {
+      const candidate = m[1]
+        .split(/\b(?:TEL|FAX|E-?MAIL|RENCOTE?K|PEMBA|PURCHASE)\b/i)[0]
+        .replace(/[\s|]+/g, '')
+        .trim();
+      if (candidate.length >= 6 && /\d{4,}/.test(candidate)) {
+        nuit = candidate;
+        break;
+      }
+    }
+  }
+
+  let buyer = '';
+  for (const line of poLines) {
+    const m = line.match(/(?:BUYER|COMPRADOR|PURCHASER|PREPARED\s*BY|ISSUED\s*BY)\s*[:;.\-]\s*([A-Za-zÀ-ÿ\s.]{3,50})/i);
+    if (m?.[1]) {
+      buyer = m[1]
+        .split(/\b(?:E-?MAIL|TECHNICIAN|EXPEDITER|CURRENCY|NUMBER|DATE)\b/i)[0]
+        .trim();
+      if (buyer) break;
+    }
+  }
+
+  let project = '';
+  for (const line of poLines) {
+    const m = line.match(/(?:\bJOB\s*(?:NO\.?|N[º°])?|\bPROJECTO?|\bPROJETO|\bCOMESSA)\s*[:;.\-]\s*([A-Z0-9][A-Z0-9\-\/]{2,20})/i);
+    if (m?.[1]) {
+      const cleaned = m[1].trim();
+      if (!/^(?:STANDARD|PACKAGE|WARRANTY)$/i.test(cleaned)) {
+        project = cleaned;
+        break;
+      }
+    }
+  }
+
+  const currency = detectCurrencyFromLines(poLines);
+  const deliveryDate =
+    extractDateNearLabel(poLines, /(?:DELIVERY\s*DATE|PREV\.?\s*ENTREGA|DATA\s*(?:DE\s*)?ENTREGA|ETA)\b/i) || '';
+
+  return { poNo, poDate, supplier, nuit, buyer, currency, project, deliveryDate };
+}
+
 function isLikelyHeaderOrFooterLine(line: string): boolean {
   const u = line.toUpperCase();
   return (
-    /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|VAT\s+AMOUNT|VALOR\s+DO\s+IVA|BANK\s+DETAILS|DADOS\s+BANC[ÁA]RIOS|IBAN|SWIFT|NIB|TERMS\s+AND\s+CONDITIONS|CONDI[ÇC][ÕO]ES\s+GERAIS|PAGE\s+\d+\s+OF|P[ÁA]GINA\s+\d+)\b/.test(
+    /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|VAT\s+AMOUNT|VALOR\s+DO\s+IVA|BANK\s+DETAILS|DADOS\s+BANC[ÁA]RIOS|IBAN|SWIFT|NIB|TERMS\s+AND\s+CONDITIONS|CONDI[ÇC][ÕO]ES\s+GERAIS)\b/.test(
       u
     ) ||
-    /^(?:IVA|VAT|V\.A\.T\.|IMPOSTO|PO\s*NO|PO\s*DATE|DATA\s*(?:DA\s*)?PO|SUPPLIER|VENDOR|FORNECEDOR|NUIT|NIF|BUYER|COMPRADOR|PROJECT|JOB|ASSET|EQUIPMENT|EQUIPAMENTO|DELIVERY\s*DATE|CURRENCY|MOEDA)\b/i.test(
+    /^(?:IVA|VAT|V\.A\.T\.|IMPOSTO|PO\s*NO|PO\s*DATE|DATA\s*(?:DA\s*)?PO|SUPPLIER|VENDOR|FORNECEDOR|NUIT|NIF|BUYER|COMPRADOR|WARRANTY|JOB|PACKAGE|XML\s*CODE|PAYMENT\s*TERMS|QUOTATION\s*REFERENCE|INCOTERMS|DELIVERY\s*PLACE|TECHNICIAN|EXPEDITER|CLIENT)\b/i.test(
       u
     ) ||
-    /^(?:ITEM|LN|LINE|POS|NO\.?|#)\s+.*(?:DESCRIPTION|DESCRI[ÇC][ÃA]O|MATERIAL).*(?:QTY|QTD|QUANTITY|PRICE|PRE[ÇC]O|TOTAL)/i.test(
-      u
-    )
+    /^(?:PAG\.?|PAGE|P[ÁA]GINA)\s*\d+\s*[\/|]\s*\d+/i.test(u)
   );
 }
 
@@ -573,14 +955,476 @@ const KNOWN_UNITS = new Set([
   'SVC',
 ]);
 
-function parsePoItemsFromLines(
+const KNOWN_UNITS_REGEX = new RegExp(
+  `(\\d[\\d.,]*|[SB][.,]?[0Oo]{2})\\s*[|!\\]}\\[\\){ijIl1]*\\s*(${[...KNOWN_UNITS].join('|')})(?:[l!}\\]|]*)?(?![A-Za-zÀ-Ÿ])`,
+  'gi'
+);
+
+function normalizeOcrTableRow(line: string): string {
+  // Separate OCR-glued QTY + UM tokens like "S.00EA!", "BoojEal", "S00{EA|" BEFORE stripping borders
+  let s = String(line || '').trim();
+
+  // Fix common OCR "BoojEal" / "B.00|EA" / "S.00EA!" / "S00{EA" -> "8.00 EA" / "5.00 EA"
+  s = s.replace(
+    /\b([0-9SB])(?:[.,]?\s*([0Oo]{2}))\s*[|!\]\[{ijIl1]*\s*(EA|UN|PC|PCS|LT|KG|SET)(?:[l!}\]|]*)(?![A-Za-zÀ-Ÿ])/gi,
+    (_m, d1, d2, unit) => {
+      const fixedD1 = d1.toUpperCase() === 'S' ? '5' : d1.toUpperCase() === 'B' ? '8' : d1;
+      const fixedD2 = String(d2 || '00').replace(/o/gi, '0');
+      return `${fixedD1}.${fixedD2} ${unit.toUpperCase()} `;
+    }
+  );
+
+  s = s
+    .replace(/[|{}\[\]!;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  s = s.replace(KNOWN_UNITS_REGEX, (_full, qtyPart, unitPart) => {
+    const fixedQty = String(qtyPart)
+      .replace(/^S/i, '5')
+      .replace(/^B/i, '8')
+      .replace(/o/gi, '0');
+    return `${fixedQty} ${unitPart.toUpperCase()} `;
+  });
+
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function parseRencotekPipeDetailBlock(
+  detailLines: string[],
+  fallbackPartNumber: string,
+  fallbackDesc: string,
+  headerProject: string
+): {
+  description: string;
+  partNumber: string;
+  rdaRef: string;
+  assetNo: string;
+  equipment: string;
+  project: string;
+} {
+  // Join meaningful detail lines, discarding isolated 4-digit TAG/ID wrap suffixes (e.g. "1350") and OCR border junk
+  const meaningfulLines: string[] = [];
+  let nonPipePrefixDesc = '';
+
+  for (const raw of detailLines) {
+    const clean = raw.replace(/^[|;:'`.,!\s]+|[|;:'`!\s]+$/g, '').trim();
+    if (!clean) continue;
+    const alnumCount = (clean.match(/[A-Za-z0-9]/g) || []).length;
+    if (alnumCount < 3) continue;
+    // Skip wrapped 4-digit TAG/ID suffix like "1350", "1360", "1370"
+    if (/^\d{3,5}$/.test(clean.replace(/[^0-9]/g, '')) && clean.length <= 8) continue;
+
+    // Check if this is just the wrapped second word of "PICK-UP PURCHASE"
+    if (/^[+*'\s]*PURCHASE$/i.test(clean) || /^PICK[\s-]*UP$/i.test(clean)) {
+      if (!nonPipePrefixDesc.toUpperCase().includes('PURCHASE')) {
+        nonPipePrefixDesc = nonPipePrefixDesc ? `${nonPipePrefixDesc} PURCHASE` : clean;
+      }
+      continue;
+    }
+
+    meaningfulLines.push(clean);
+  }
+
+  // Merge wrapped detail lines carefully (preserving `|` separators)
+  const joinedDetail = meaningfulLines
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const rdaRefs = extractRdaRefsFromText(joinedDetail);
+  const rdaRef = rdaRefs[0]?.raw || '';
+
+  let assetNo = '';
+  let equipment = '';
+  let description = '';
+  let partNumber = '';
+
+  // Check if RENCOTEK pipe format is present (`A00219 | RDA_PB0483 | MITSUBISHI L200 ... | FUEL FILTER - Code: 1770A338 | ...`)
+  if (joinedDetail.includes('|')) {
+    const rawSegs = joinedDetail
+      .split('|')
+      .map((s) => s.trim())
+      .filter((s) => (s.match(/[A-Za-z0-9]/g) || []).length >= 2);
+
+    const rdaSegIdx = rawSegs.findIndex((s) => extractRdaRefsFromText(s).length > 0);
+    const catSegIdx = rawSegs.findIndex((s) => /^(?:Category|Purchase\s+Scope)\s*:/i.test(s));
+
+    // Segment before RDA is typically Asset Nº (e.g. A00219, or OCR AD0219/IAQD219/EHHAG0219)
+    if (rdaSegIdx > 0) {
+      const segBefore = rawSegs[rdaSegIdx - 1].toUpperCase();
+      const assetMatch = segBefore.match(/(A[0OQDG]{1,2}[0-9OZD]{2,5})\b/);
+      if (assetMatch?.[1]) {
+        assetNo = `A${assetMatch[1].slice(1).replace(/[DOQG]/g, '0').replace(/Z/g, '2')}`;
+      } else {
+        const candAsset = segBefore.replace(/[^A-Z0-9\-]/g, '');
+        if (/^[A-Z0-9\-]{2,12}$/.test(candAsset)) {
+          assetNo = candAsset;
+        }
+      }
+    }
+
+    // Segments between RDA and Category/end hold Equipment and Item Description + Code
+    const middleStart = rdaSegIdx >= 0 ? rdaSegIdx + 1 : 0;
+    const middleEnd = catSegIdx >= 0 ? catSegIdx : rawSegs.length;
+    const middleSegs = rawSegs.slice(middleStart, middleEnd);
+
+    if (middleSegs.length >= 2) {
+      equipment = middleSegs[0].trim();
+      const descSeg = middleSegs.slice(1).join(' | ').trim();
+      const codeSplit = descSeg.split(/\s*-\s*Code\s*[:;.\-]?\s*|\bCode\s*[:;.\-]\s*/i);
+      description = (codeSplit[0] || '').trim();
+      if (codeSplit[1]) {
+        const pnToken = codeSplit[1].trim().split(/\s+/)[0]?.replace(/[,;|]+$/, '') || '';
+        if (pnToken && pnToken.length >= 2 && !/^N\/?A$/i.test(pnToken)) {
+          partNumber = pnToken;
+        }
+      }
+    } else if (middleSegs.length === 1) {
+      const seg = middleSegs[0];
+      const codeSplit = seg.split(/\s*-\s*Code\s*[:;.\-]?\s*|\bCode\s*[:;.\-]\s*/i);
+      description = (codeSplit[0] || '').trim();
+      if (codeSplit[1]) {
+        const pnToken = codeSplit[1].trim().split(/\s+/)[0]?.replace(/[,;|]+$/, '') || '';
+        if (pnToken && pnToken.length >= 2 && !/^N\/?A$/i.test(pnToken)) {
+          partNumber = pnToken;
+        }
+      }
+    }
+  }
+
+  // Fallback Code: extraction even if pipes were garbled by OCR
+  if (!partNumber) {
+    const codeMatch = joinedDetail.match(/\bCode\s*[:;.\-]\s*([A-Z0-9][A-Z0-9\-\/.]{2,24})/i);
+    if (codeMatch?.[1] && !/^N\/?A$/i.test(codeMatch[1])) {
+      partNumber = codeMatch[1].trim();
+    }
+  }
+
+  if (!description) {
+    const fallbackCombined = [fallbackDesc, nonPipePrefixDesc].filter(Boolean).join(' ').trim();
+    description = joinedDetail || fallbackCombined;
+  }
+
+  if (!partNumber) {
+    partNumber = fallbackPartNumber;
+  }
+
+  return {
+    description: description.replace(/\s+/g, ' ').trim(),
+    partNumber: partNumber.trim(),
+    rdaRef,
+    assetNo,
+    equipment,
+    project: headerProject,
+  };
+}
+
+function isRencotekItemStartLine(line: string): boolean {
+  const norm = normalizeOcrTableRow(line);
+  if (!norm || norm.length < 10) return false;
+  if (isLikelyHeaderOrFooterLine(norm)) return false;
+
+  // Must NOT be a pipe detail line (detail lines have RDA_... / Category: / Purchase Scope:)
+  if (/\b(?:Purchase\s+Scope|Category|Year:\s*\d{4}|S\/N:)\b/i.test(line)) return false;
+  if (/\bRDA_(?:PB|AF|MP)/i.test(line)) return false;
+
+  const hasDeliveryDateTail =
+    /(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{3,4}\/\d{2,4}|(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])20\d{2})\s*$/.test(
+      norm
+    );
+  const hasUnitWord = norm
+    .split(/\s+/)
+    .some((w) => KNOWN_UNITS.has(w.replace(/[.,;:()]/g, '').toUpperCase()));
+  const startsWithTagId = /^[I1l|]?\d{6,9}[-–]?\b/i.test(norm);
+  const hasPartCol = /\b[I1l]?\d{6,8}[-–]\d{2,4}[A-Z0-9]*\b/i.test(norm);
+
+  if (hasDeliveryDateTail && (hasUnitWord || startsWithTagId || hasPartCol)) return true;
+  if (startsWithTagId && hasUnitWord) return true;
+  if (hasPartCol && hasUnitWord) return true;
+  return false;
+}
+
+function parseRencotekItems(
+  lines: string[],
+  headerDefaults: { project: string; assetNo: string; equipment: string; deliveryDate: string }
+): PoExtractedItem[] {
+  // Find start of table body (line after header or after WARRANTY / JOB / PACKAGE)
+  let tableStartIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const u = lines[i].toUpperCase();
+    if (
+      (/\bTAG\b|\bPART\s*NUMBER\b|\bPARTNUMBER\b/.test(u) && /\bQTY\b|\bUNIT\s*PRICE\b|\bTOTAL\b|\bDELIVERY\b/.test(u)) ||
+      (/\bWARRANTY\b/.test(u) && /\bPACKAGE\b/.test(u))
+    ) {
+      tableStartIdx = i + 1;
+    }
+  }
+
+  // Group item blocks: each block = { mainLine, detailLines[] }
+  const blocks: Array<{ mainLine: string; detailLines: string[] }> = [];
+  let inTable = false;
+
+  for (let i = tableStartIdx; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine) continue;
+
+    if (isLikelyHeaderOrFooterLine(rawLine)) {
+      if (
+        inTable &&
+        /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|GRAND\s+TOTAL|TOTAL\s+GERAL|PAG\.?\s*\d+)\b/i.test(
+          rawLine
+        )
+      ) {
+        break;
+      }
+      continue;
+    }
+
+    if (isRencotekItemStartLine(rawLine)) {
+      inTable = true;
+      blocks.push({ mainLine: rawLine, detailLines: [] });
+    } else if (inTable && blocks.length > 0) {
+      blocks[blocks.length - 1].detailLines.push(rawLine);
+    }
+  }
+
+  if (blocks.length === 0) return [];
+
+  const items: PoExtractedItem[] = [];
+  const usedLineIndices = new Set<number>();
+
+  blocks.forEach((blk, idx) => {
+    const normMain = normalizeOcrTableRow(blk.mainLine);
+
+    // 1. Extract trailing delivery date (DD/MM/YYYY, OCR 1812/2026, or 18122026) and remove it from working string
+    let rowDeliveryDate = headerDefaults.deliveryDate;
+    let working = normMain;
+    const dateTailMatch = working.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s*$/);
+    if (dateTailMatch?.[1]) {
+      rowDeliveryDate = normalizeDateDDMMYYYY(dateTailMatch[1]) || rowDeliveryDate;
+      working = working.slice(0, dateTailMatch.index).trim();
+    } else {
+      const brokenSlashDate = working.match(/\b(\d{2})(\d{2})\/(20\d{2})\s*$/);
+      if (brokenSlashDate) {
+        rowDeliveryDate = `${brokenSlashDate[1]}/${brokenSlashDate[2]}/${brokenSlashDate[3]}`;
+        working = working.slice(0, brokenSlashDate.index).trim();
+      } else {
+        const compactDateTail = working.match(/\b(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(20[2-3]\d)\s*$/);
+        if (compactDateTail) {
+          rowDeliveryDate = `${compactDateTail[1]}/${compactDateTail[2]}/${compactDateTail[3]}`;
+          working = working.slice(0, compactDateTail.index).trim();
+        }
+      }
+    }
+
+    // 2. Extract TAG/ID and PART NUMBER columns from the left side so their digits don't leak into QTY/PRICE
+    let colPartNumber = '';
+    working = working.replace(/^[I1l]?\d{6,9}(?:[-–]\d{2,5})?[-–]?\s*/i, '').trim();
+
+    const pnColMatch = working.match(/^([A-Z0-9]{4,14}[-–][A-Z0-9]{2,12})\b/i);
+    if (pnColMatch?.[1]) {
+      colPartNumber = pnColMatch[1].trim();
+      working = working.slice(pnColMatch[0].length).trim();
+    } else {
+      const pickUpIdx = working.search(/\bPICK[\s-]*UP\b/i);
+      if (pickUpIdx > 0) {
+        const beforeToken = working.slice(0, pickUpIdx).trim();
+        if (beforeToken && !/\s/.test(beforeToken) && beforeToken.length >= 6) {
+          colPartNumber = beforeToken;
+          working = working.slice(pickUpIdx).trim();
+        }
+      }
+    }
+
+    // 3. Split around UM (`EA`, `UN`, `PC`, etc.) to isolate [description + qty] vs [prices]
+    const words = working.split(/\s+/);
+    const unitWordIdx = words.findIndex((w) => KNOWN_UNITS.has(w.replace(/[.,;:()]/g, '').toUpperCase()));
+
+    let unit = '';
+    let quantity: number | null = null;
+    let unitPriceExclVat: number | null = null;
+    let totalExclVat: number | null = null;
+    let rawUnitPrice = '';
+    let rawTotal = '';
+    let mainDesc = '';
+
+    if (unitWordIdx >= 0) {
+      unit = words[unitWordIdx].replace(/[.,;:()]/g, '').toUpperCase();
+      const leftWords = words.slice(0, unitWordIdx);
+      const rightWords = words.slice(unitWordIdx + 1);
+
+      const qtyCandidateRaw = leftWords[leftWords.length - 1] || '';
+      const qtyParsed = parseLocalizedNumber(qtyCandidateRaw);
+      if (qtyParsed !== null && qtyParsed > 0) {
+        quantity = qtyParsed;
+        mainDesc = leftWords.slice(0, -1).join(' ').trim();
+      } else {
+        mainDesc = leftWords.join(' ').trim();
+      }
+
+      const priceNums = rightWords
+        .map((w) => ({ raw: w, val: parseLocalizedNumber(w) }))
+        .filter((x) => x.val !== null && x.val >= 0) as Array<{ raw: string; val: number }>;
+
+      if (priceNums.length >= 2) {
+        rawTotal = priceNums[priceNums.length - 1].raw;
+        totalExclVat = priceNums[priceNums.length - 1].val;
+        const upItem = priceNums.length >= 3 && priceNums[priceNums.length - 2].val > 100
+          ? priceNums[priceNums.length - 2]
+          : priceNums[0];
+        rawUnitPrice = upItem.raw;
+        unitPriceExclVat = upItem.val;
+      } else if (priceNums.length === 1) {
+        rawTotal = priceNums[0].raw;
+        totalExclVat = priceNums[0].val;
+      }
+    } else {
+      const allNums = [...working.matchAll(/\b\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,4})?\b/g)]
+        .map((m) => ({ raw: m[0], index: m.index ?? 0, val: parseLocalizedNumber(m[0]) }))
+        .filter((x) => x.val !== null && x.val > 0);
+
+      if (allNums.length >= 3) {
+        const tail = allNums.slice(-3);
+        quantity = tail[0].val;
+        rawUnitPrice = tail[1].raw;
+        unitPriceExclVat = tail[1].val;
+        rawTotal = tail[2].raw;
+        totalExclVat = tail[2].val;
+        mainDesc = working.slice(0, tail[0].index).trim();
+      } else if (allNums.length === 2) {
+        const tail = allNums.slice(-2);
+        const a = tail[0].val as number;
+        const b = tail[1].val as number;
+        if (a >= 100 && b >= a) {
+          // Likely [unitPrice, total] when QTY was missed -> infer qty
+          rawUnitPrice = tail[0].raw;
+          unitPriceExclVat = a;
+          rawTotal = tail[1].raw;
+          totalExclVat = b;
+          const inferredQ = b / a;
+          if (inferredQ > 0 && inferredQ <= 1000) {
+            quantity = Math.abs(inferredQ - Math.round(inferredQ)) < 0.03 ? Math.round(inferredQ) : Math.round(inferredQ * 100) / 100;
+          }
+        } else {
+          quantity = a;
+          rawTotal = tail[1].raw;
+          totalExclVat = b;
+        }
+        mainDesc = working.slice(0, tail[0].index).trim();
+      } else if (allNums.length === 1) {
+        rawTotal = allNums[0].raw;
+        totalExclVat = allNums[0].val;
+        mainDesc = working.slice(0, allNums[0].index).trim();
+      } else {
+        mainDesc = working;
+      }
+    }
+
+    // 4. RENCOTEK arithmetic self-healing (handles OCR-dropped decimals on 2-dec QTY, 4-dec DISC. PRICE, and 2-dec TOTAL!)
+    const totalHasSep = /[.,]/.test(rawTotal);
+    const upHasSep = /[.,]/.test(rawUnitPrice);
+
+    // Fix missing comma on 2-decimal TOTAL (e.g. "1136295" -> "11362.95") when DISC. PRICE was 4-decimal without comma ("22728800")
+    if (
+      !totalHasSep &&
+      totalExclVat !== null &&
+      totalExclVat >= 10000 &&
+      quantity !== null &&
+      quantity > 0 &&
+      unitPriceExclVat !== null &&
+      unitPriceExclVat > 0
+    ) {
+      const candTotal = totalExclVat / 100;
+      const candUp = !upHasSep && unitPriceExclVat >= 10000 ? unitPriceExclVat / 10000 : unitPriceExclVat;
+      if (Math.abs(quantity * candUp - candTotal) <= Math.max(5, candTotal * 0.05)) {
+        totalExclVat = Math.round(candTotal * 100) / 100;
+        unitPriceExclVat = Math.round((totalExclVat / quantity) * 10000) / 10000;
+      }
+    }
+
+    if (quantity !== null && totalExclVat !== null && totalExclVat > 0) {
+      if (unitPriceExclVat !== null && unitPriceExclVat > 0) {
+        const diff = Math.abs(quantity * unitPriceExclVat - totalExclVat);
+        if (diff > Math.max(2, totalExclVat * 0.05)) {
+          if (
+            quantity >= 100 &&
+            quantity % 100 === 0 &&
+            Math.abs((quantity / 100) * unitPriceExclVat - totalExclVat) <= Math.max(2, totalExclVat * 0.05)
+          ) {
+            quantity = quantity / 100;
+          } else if (
+            !upHasSep &&
+            unitPriceExclVat >= 10000 &&
+            Math.abs(quantity * (unitPriceExclVat / 10000) - totalExclVat) <= Math.max(2, totalExclVat * 0.05)
+          ) {
+            unitPriceExclVat = Math.round((unitPriceExclVat / 10000) * 10000) / 10000;
+          } else if (
+            quantity >= 100 &&
+            quantity % 100 === 0 &&
+            !upHasSep &&
+            unitPriceExclVat >= 10000 &&
+            Math.abs((quantity / 100) * (unitPriceExclVat / 10000) - totalExclVat) <=
+              Math.max(10, totalExclVat * 0.05)
+          ) {
+            quantity = quantity / 100;
+            unitPriceExclVat = Math.round((totalExclVat / quantity) * 10000) / 10000;
+          } else if (
+            /[.,]\d{4}$/.test(rawUnitPrice) &&
+            quantity * unitPriceExclVat > totalExclVat * 1.8
+          ) {
+            totalExclVat = Math.round(quantity * unitPriceExclVat * 100) / 100;
+          } else {
+            unitPriceExclVat = Math.round((totalExclVat / quantity) * 10000) / 10000;
+          }
+        }
+      } else if (quantity > 0) {
+        unitPriceExclVat = Math.round((totalExclVat / quantity) * 10000) / 10000;
+      }
+    }
+
+    // 5. Parse the RENCOTEK pipe-delimited detail block below the main row
+    const parsedDetail = parseRencotekPipeDetailBlock(
+      blk.detailLines,
+      colPartNumber,
+      mainDesc,
+      headerDefaults.project
+    );
+
+    const lineNumber = idx + 1;
+    let resolvedLineIndex = lineNumber;
+    while (usedLineIndices.has(resolvedLineIndex)) {
+      resolvedLineIndex += 1;
+    }
+    usedLineIndices.add(resolvedLineIndex);
+
+    items.push({
+      lineIndex: resolvedLineIndex,
+      description: parsedDetail.description || mainDesc,
+      partNumber: parsedDetail.partNumber,
+      rdaRef: parsedDetail.rdaRef,
+      project: parsedDetail.project || headerDefaults.project,
+      assetNo: parsedDetail.assetNo || headerDefaults.assetNo,
+      equipment: parsedDetail.equipment || headerDefaults.equipment,
+      quantity,
+      unit,
+      unitPriceExclVat,
+      totalExclVat,
+      deliveryDate: rowDeliveryDate,
+    });
+  });
+
+  return items;
+}
+
+function parseGenericPoItemsFromLines(
   lines: string[],
   headerDefaults: { project: string; assetNo: string; equipment: string; deliveryDate: string }
 ): PoExtractedItem[] {
   const items: PoExtractedItem[] = [];
+  const usedLineIndices = new Set<number>();
   let lineCounter = 0;
 
-  // Locate where table body starts if an explicit header exists
   let startIdx = 0;
   for (let i = 0; i < lines.length; i++) {
     const u = lines[i].toUpperCase();
@@ -603,20 +1447,14 @@ function parsePoItemsFromLines(
       continue;
     }
 
-    // Extract money/number tokens in this line
-    // Look for pattern with >= 2 numeric values (e.g. qty + unit/total price, or qty + unitPrice + total)
     const tokenMatches = [...rawLine.matchAll(/\b\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,4})?\b/g)];
     const rdaRefs = extractRdaRefsFromText(rawLine);
 
-    // Check if line looks like an item row:
-    // Case A: Starts with line number (1, 01, 10, 0010) and has numbers or unit
     const startsWithIdxMatch = rawLine.match(/^(?:0*(\d{1,3}))\s{1,}(.+)$/);
-    // Case B: Has unit token + price numbers, or has explicit RDA ref
     const words = rawLine.split(/\s+/);
     const hasUnitWord = words.some((w) => KNOWN_UNITS.has(w.replace(/[.,;:()]/g, '').toUpperCase()));
 
     if (tokenMatches.length < 2 && rdaRefs.length === 0 && !hasUnitWord) {
-      // Check if this is a continuation line for previous item (e.g. carrying RDA_PB0504 or Part Number)
       if (items.length > 0 && rawLine.length < 120 && !/[:=].*total/i.test(rawLine)) {
         const prev = items[items.length - 1];
         if (!prev.rdaRef && rdaRefs.length > 0) {
@@ -630,7 +1468,6 @@ function parsePoItemsFromLines(
       continue;
     }
 
-    // Must have at least 2 numeric values OR (1 numeric value + RDA ref) to be treated as item row
     const numericCandidates = tokenMatches
       .map((m) => ({
         raw: m[0],
@@ -640,13 +1477,10 @@ function parsePoItemsFromLines(
       .filter((x) => x.val !== null);
 
     if (numericCandidates.length < 2 && !startsWithIdxMatch) continue;
-    // Skip dates mistaken as numbers (e.g., 15/04/2026)
     const nonDateNums = numericCandidates.filter((c) => {
       const around = rawLine.slice(Math.max(0, c.index - 2), c.index + c.raw.length + 2);
       if (/\d[\/]\d/.test(around)) return false;
-      // Ignore leading index number from numericCandidates if startsWithIdxMatch
       if (startsWithIdxMatch && c.index === 0 && c.val !== null && c.val <= 500) return false;
-      // Ignore numbers inside RDA_PB0504
       if (rdaRefs.some((r) => rawLine.toUpperCase().includes(r.raw.toUpperCase()) && c.raw === String(r.numberInt))) {
         const before = rawLine.slice(Math.max(0, c.index - 4), c.index).toUpperCase();
         if (/(?:PB|AF|MP|RDA)/.test(before)) return false;
@@ -656,10 +1490,8 @@ function parsePoItemsFromLines(
 
     if (nonDateNums.length === 0) continue;
 
-    // Extract description part (text before the qty/price tail or after leading line number)
     let working = startsWithIdxMatch ? startsWithIdxMatch[2].trim() : rawLine;
 
-    // Extract explicit Part Number, or standalone hyphenated P/N code (excluding RDA / PO / date tokens)
     let partNumber = '';
     const pnMatch = working.match(
       /(?:P\/N|PN|PART\s*(?:NO|N[º°]|NUMBER)|REF\.?|C[ÓO]D(?:IGO)?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-\/.]{2,24})/i
@@ -679,7 +1511,6 @@ function parsePoItemsFromLines(
       }
     }
 
-    // Extract unit
     let unit = '';
     for (const w of words) {
       const cleaned = w.replace(/[.,;:()]/g, '').toUpperCase();
@@ -689,7 +1520,6 @@ function parsePoItemsFromLines(
       }
     }
 
-    // Heuristic on trailing numbers: [qty, unitPrice, total] OR [qty, total]
     let quantity: number | null = null;
     let unitPriceExclVat: number | null = null;
     let totalExclVat: number | null = null;
@@ -697,15 +1527,9 @@ function parsePoItemsFromLines(
     const tailNums = nonDateNums.slice(-3).map((x) => x.val as number);
     if (tailNums.length === 3) {
       const [q, u, tot] = tailNums;
-      if (q > 0 && u >= 0 && Math.abs(q * u - tot) <= Math.max(0.5, tot * 0.03)) {
-        quantity = q;
-        unitPriceExclVat = u;
-        totalExclVat = tot;
-      } else {
-        quantity = q;
-        unitPriceExclVat = u;
-        totalExclVat = tot;
-      }
+      quantity = q;
+      unitPriceExclVat = u;
+      totalExclVat = tot;
     } else if (tailNums.length === 2) {
       const [a, b] = tailNums;
       if (a > 0 && a <= 100000 && b >= a) {
@@ -720,7 +1544,6 @@ function parsePoItemsFromLines(
       totalExclVat = tailNums[0];
     }
 
-    // Clean description by trimming trailing currency + numbers + unit column
     let description = working
       .replace(/\b(?:MZN|EUR|USD|MTN|MT)\b/gi, ' ')
       .replace(/\s{2,}.*$/, '')
@@ -730,8 +1553,16 @@ function parsePoItemsFromLines(
     }
 
     lineCounter += 1;
+    const rawLineNum = startsWithIdxMatch ? Number(startsWithIdxMatch[1]) : 0;
+    let resolvedLineIndex =
+      rawLineNum > 0 && !usedLineIndices.has(rawLineNum) ? rawLineNum : lineCounter;
+    while (usedLineIndices.has(resolvedLineIndex)) {
+      resolvedLineIndex += 1;
+    }
+    usedLineIndices.add(resolvedLineIndex);
+
     items.push({
-      lineIndex: startsWithIdxMatch ? Number(startsWithIdxMatch[1]) || lineCounter : lineCounter,
+      lineIndex: resolvedLineIndex,
       description,
       partNumber,
       rdaRef: rdaRefs[0]?.raw || '',
@@ -749,119 +1580,98 @@ function parsePoItemsFromLines(
   return items;
 }
 
+function parsePoItemsFromLines(
+  lines: string[],
+  headerDefaults: { project: string; assetNo: string; equipment: string; deliveryDate: string }
+): PoExtractedItem[] {
+  const rencotekItems = parseRencotekItems(lines, headerDefaults);
+  if (rencotekItems.length > 0) return rencotekItems;
+  return parseGenericPoItemsFromLines(lines, headerDefaults);
+}
+
 export async function extractPoFromPdfLocally(params: {
   pdfBuffer: Buffer;
   fileName: string;
 }): Promise<LocalPdfExtractionResult> {
   const pages = await extractTextPerPage(params.pdfBuffer);
-  const allLines = pages.flatMap((p) => p.lines);
-  const fullText = pages.map((p) => `--- Página ${p.pageNumber} (${p.source}) ---\n${p.rawText}`).join('\n\n');
 
-  const usedOcr = pages.some((p) => p.source === 'OCR');
-  const usedText = pages.some((p) => p.source === 'TEXT');
+  // Strictly isolate RENCOTEK PO page(s) and IGNORE all other pages (Terms & Conditions, Quotations, RDAs, etc.)
+  const rencotekPoPages = pages.filter((p) => scoreRencotekPoPage(p.rawText).isRencotekPo);
+  const genericPoPages =
+    rencotekPoPages.length > 0
+      ? rencotekPoPages
+      : pages.filter((p) => classifyPage(p.rawText).isPo);
+
+  const selectedPoPages = genericPoPages.length > 0 ? genericPoPages : pages;
+  const ignoredCount = Math.max(0, pages.length - selectedPoPages.length);
+
+  const usedOcr = selectedPoPages.some((p) => p.source === 'OCR');
+  const usedText = selectedPoPages.some((p) => p.source === 'TEXT');
   const extractionMode: 'LOCAL_TEXT' | 'LOCAL_OCR' | 'LOCAL_HYBRID' =
     usedOcr && usedText ? 'LOCAL_HYBRID' : usedOcr ? 'LOCAL_OCR' : 'LOCAL_TEXT';
 
-  let hasPo = false;
-  let hasQuotation = false;
-  let hasRdaForm = false;
-  const poLines: string[] = [];
-  const quotLines: string[] = [];
-  const rdaFormLines: string[] = [];
+  const poLines = selectedPoPages.flatMap((p) => p.lines);
+  const focusNote =
+    ignoredCount > 0
+      ? `[Leitura focada apenas na PO (Pág. ${selectedPoPages.map((p) => p.pageNumber).join(', ')}) — ${ignoredCount} página(s) ignorada(s)]\n\n`
+      : '';
+  const focusedText =
+    focusNote +
+    selectedPoPages
+      .map((p) => `--- Página ${p.pageNumber} (${p.source}) ---\n${p.rawText}`)
+      .join('\n\n');
 
-  for (const p of pages) {
-    const cls = classifyPage(p.rawText);
-    if (cls.isPo) {
-      hasPo = true;
-      poLines.push(...p.lines);
-    }
-    if (cls.isQuotation) {
-      hasQuotation = true;
-      quotLines.push(...p.lines);
-    }
-    if (cls.isRda) {
-      hasRdaForm = true;
-      rdaFormLines.push(...p.lines);
-    }
-  }
-
-  const primaryLines = poLines.length > 0 ? poLines : allLines;
-
-  let poNo = extractFirstMatch(primaryLines, [
-    /(?:PURCHASE\s+ORDER\s*(?:NO\.?|N[º°]|NUMBER|#)?|ORDEM\s+DE\s+COMPRA\s*(?:N[º°]|NO\.?)?|P\.?O\.?\s*(?:NO\.?|N[º°]|NUMBER|#)|N[º°]\s*PO)\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-\/.]{2,30})/i,
-    /\b(PO[\-_\/]\d{2,4}[\-_\/]\d{1,6})\b/i,
-    /\b(PO[\-\s]?\d{4,10})\b/i,
-  ]);
-
+  const hdr = extractRencotekHeader(selectedPoPages);
+  let poNo = hdr.poNo;
   if (!poNo) {
     const fnameMatch = params.fileName.match(/(PO[\-_]?\d{3,12}(?:[\-_]\d{1,6})?)/i);
     if (fnameMatch?.[1]) poNo = fnameMatch[1].toUpperCase();
   }
 
-  const poDate =
-    extractDateNearLabel(primaryLines, /(?:PO\s*DATE|DATA\s*(?:DA\s*)?PO|ORDER\s*DATE|ISSUE\s*DATE|DATA\s*EMISS[ÃA]O|DATE)\b/i) ||
-    '';
+  const items = parsePoItemsFromLines(poLines, {
+    project: hdr.project,
+    assetNo: '',
+    equipment: '',
+    deliveryDate: hdr.deliveryDate,
+  });
 
-  const deliveryDate =
-    extractDateNearLabel(primaryLines, /(?:DELIVERY\s*DATE|PREV\.?\s*ENTREGA|DATA\s*(?:DE\s*)?ENTREGA|ETA|EXPECTED\s*DELIVERY)\b/i) ||
-    '';
+  // Derive header-level RDA, Asset, Equipment, and Delivery Date strictly from the PO page(s) & items
+  const allPoRdaRefs = extractRdaRefsFromText(poLines.join(' '));
+  const rdaNo =
+    allPoRdaRefs[0]?.canonical ||
+    (items.find((it) => it.rdaRef)?.rdaRef ? extractRdaRefsFromText(items.find((it) => it.rdaRef)!.rdaRef)[0]?.canonical || '' : '');
 
-  const supplier = extractSupplierName(primaryLines);
+  const assetNo =
+    items.find((it) => it.assetNo)?.assetNo ||
+    extractFirstMatch(poLines, [/(?:ASSET\s*(?:NO\.?|N[º°])?|FLEET\s*(?:NO\.?|N[º°])?|MATR[ÍI]CULA)\s*[:\-]?\s*([A-Z0-9\-\/]{2,20})/i]);
 
-  const nuit = extractFirstMatch(primaryLines, [
-    /(?:NUIT|NIF|VAT\s*(?:NO\.?|N[º°]|ID)?|P\.?IVA|TAX\s*ID)\s*[:\-]?\s*([A-Z0-9\-\/]{6,20})/i,
-  ]);
+  const equipment =
+    items.find((it) => it.equipment)?.equipment ||
+    extractFirstMatch(poLines, [/(?:EQUIPMENT|EQUIPAMENTO|MACHINE|M[ÁA]QUINA|MODELO?)\s*[:\-]\s*(.{3,50})/i]);
 
-  const buyer = extractFirstMatch(primaryLines, [
-    /(?:BUYER|COMPRADOR|PURCHASER|PREPARED\s*BY|ISSUED\s*BY|ATTN|ATTENTION)\s*[:\-]\s*([A-Za-zÀ-ÿ\s.]{3,45})/i,
-  ]);
-
-  const project = extractFirstMatch(primaryLines, [
-    /(?:JOB\s*(?:NO\.?|N[º°])?|PROJECTO?|PROJETO|COMESSA|COMMESSA|COST\s*CENTER|C\.C\.?)\s*[:\-]?\s*([A-Z0-9\-\/]{3,20})/i,
-  ]);
-
-  const assetNo = extractFirstMatch(allLines, [
-    /(?:ASSET\s*(?:NO\.?|N[º°])?|FLEET\s*(?:NO\.?|N[º°])?|MATR[ÍI]CULA)\s*[:\-]?\s*([A-Z0-9\-\/]{2,20})/i,
-  ]);
-
-  const equipment = extractFirstMatch(allLines, [
-    /(?:EQUIPMENT|EQUIPAMENTO|MACHINE|M[ÁA]QUINA|MODELO?)\s*[:\-]\s*(.{3,50})/i,
-  ]);
-
-  const allRdaRefs = extractRdaRefsFromText(allLines.join(' '));
-  const rdaNo = allRdaRefs[0]?.canonical || '';
-
-  const currency = detectCurrencyFromLines(primaryLines);
+  const deliveryDate = hdr.deliveryDate || items.find((it) => it.deliveryDate)?.deliveryDate || '';
 
   const subRes = extractLabeledAmount(
-    primaryLines,
+    poLines,
     /\b(?:SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL\.?\s*VAT|NET\s+AMOUNT|NET\s+TOTAL|IMPONIBILE|VALOR\s+L[ÍI]QUIDO)\b/i
   );
   const vatRes = extractLabeledAmount(
-    primaryLines,
-    /^(?!.*\b(?:SUBTOTAL|SUB-TOTAL|EXCL\.?|SEM\s+IVA|INCL\.?|COM\s+IVA|NUIT|ID)\b).*\b(?:IVA|VAT|V\.A\.T\.|IMPOSTO)\b/i
+    poLines,
+    /^(?!.*\b(?:SUBTOTAL|SUB-TOTAL|EXCL\.?|SEM\s+IVA|INCL\.?|COM\s+IVA|NUIT|VAT\s*N\.?|ID)\b).*\b(?:IVA|VAT|V\.A\.T\.|IMPOSTO)\b/i
   );
   const totInclRes = extractLabeledAmount(
-    primaryLines,
+    poLines,
     /\b(?:TOTAL\s+COM\s+IVA|TOTAL\s+INCL\.?\s*VAT|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+A\s+PAGAR|AMOUNT\s+DUE)\b/i
   );
 
-  const items = parsePoItemsFromLines(primaryLines, {
-    project,
-    assetNo,
-    equipment,
-    deliveryDate,
-  });
-
-  // Compute missing subtotal from items if items exist
   let subtotalExclVat = subRes.amount;
   if (subtotalExclVat === null && items.length > 0) {
     const sum = items.reduce((acc, it) => acc + (Number(it.totalExclVat) || 0), 0);
     if (sum > 0) subtotalExclVat = Math.round(sum * 100) / 100;
   }
 
-  let vatAmount = vatRes.amount;
-  let vatRate = vatRes.rate;
+  const vatAmount = vatRes.amount;
+  const vatRate = vatRes.rate;
   let totalInclVat = totInclRes.amount;
 
   if (totalInclVat === null && subtotalExclVat !== null && vatAmount !== null) {
@@ -870,40 +1680,6 @@ export async function extractPoFromPdfLocally(params: {
     subtotalExclVat = Math.round((totalInclVat - vatAmount) * 100) / 100;
   }
 
-  const documentDivergences: PoDocumentDivergence[] = [];
-  if (hasPo && hasQuotation && quotLines.length > 0) {
-    const quotCurrency = detectCurrencyFromLines(quotLines);
-    if (currency && quotCurrency && currency !== quotCurrency) {
-      documentDivergences.push({
-        severity: 'HIGH',
-        source: 'PDF_DOCS',
-        field: 'Moeda (PO vs Cotação)',
-        poValue: currency,
-        quotationValue: quotCurrency,
-        message: `Moeda na PO (${currency}) difere da Cotação (${quotCurrency}).`,
-      });
-    }
-    const quotSub = extractLabeledAmount(
-      quotLines,
-      /\b(?:SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL\.?\s*VAT|NET\s+TOTAL)\b/i
-    ).amount;
-    if (
-      subtotalExclVat !== null &&
-      quotSub !== null &&
-      Math.abs(subtotalExclVat - quotSub) > 0.05
-    ) {
-      documentDivergences.push({
-        severity: 'MEDIUM',
-        source: 'PDF_DOCS',
-        field: 'Total sem IVA (PO vs Cotação)',
-        poValue: String(subtotalExclVat),
-        quotationValue: String(quotSub),
-        message: `Subtotal sem IVA na PO (${subtotalExclVat}) difere da Cotação (${quotSub}).`,
-      });
-    }
-  }
-
-  // Ensure at least 1 empty editable line if OCR/parser could not isolate line items cleanly
   const finalItems: PoExtractedItem[] =
     items.length > 0
       ? items
@@ -913,7 +1689,7 @@ export async function extractPoFromPdfLocally(params: {
             description: '',
             partNumber: '',
             rdaRef: rdaNo,
-            project,
+            project: hdr.project,
             assetNo,
             equipment,
             quantity: null,
@@ -927,12 +1703,12 @@ export async function extractPoFromPdfLocally(params: {
   return {
     header: {
       poNo,
-      poDate,
-      supplier,
-      nuit,
-      buyer,
-      currency,
-      project,
+      poDate: hdr.poDate,
+      supplier: hdr.supplier,
+      nuit: hdr.nuit,
+      buyer: hdr.buyer,
+      currency: hdr.currency,
+      project: hdr.project,
       rdaNo,
       assetNo,
       equipment,
@@ -942,15 +1718,15 @@ export async function extractPoFromPdfLocally(params: {
       vatRate,
       totalInclVat,
       documentsDetected: {
-        hasPo: hasPo || !hasQuotation,
-        hasQuotation,
-        hasRdaForm: hasRdaForm || Boolean(rdaNo),
-        pageCount: pages.length,
+        hasPo: true,
+        hasQuotation: false,
+        hasRdaForm: Boolean(rdaNo),
+        pageCount: selectedPoPages.length,
       },
     },
     items: finalItems,
-    documentDivergences,
+    documentDivergences: [],
     extractionMode,
-    rawTextPreview: fullText.slice(0, 24000),
+    rawTextPreview: focusedText.slice(0, 24000),
   };
 }

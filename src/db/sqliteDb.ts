@@ -15,12 +15,57 @@ if (!fs.existsSync(DATA_DIR)) {
 
 const DB_PATH = path.join(DATA_DIR, 'armazem_stock.db');
 
-export const sqlite = new Database(DB_PATH);
+function removeWalSidecarFiles() {
+  for (const suffix of ['-wal', '-shm']) {
+    const p = `${DB_PATH}${suffix}`;
+    try {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {}
+  }
+}
 
-// Configuração de performance do SQLite (WAL mode + PRAGMA optimizations)
-sqlite.pragma('journal_mode = WAL');
-sqlite.pragma('synchronous = NORMAL');
-sqlite.pragma('foreign_keys = ON');
+function tryOpenAndVerifyDb(): InstanceType<typeof Database> {
+  const db = new Database(DB_PATH);
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.pragma('foreign_keys = ON');
+    const check = db.pragma('quick_check', { simple: true });
+    if (String(check || '').toLowerCase() !== 'ok') {
+      throw new Error(`SQLite quick_check falhou: ${String(check)}`);
+    }
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {}
+    throw err;
+  }
+}
+
+function openHealthySqliteDatabase(): InstanceType<typeof Database> {
+  try {
+    return tryOpenAndVerifyDb();
+  } catch (err: any) {
+    console.warn('[SQLite Recovery] Erro ao abrir armazem_stock.db, a remover WAL/SHM corrompidos:', err?.message || err);
+    removeWalSidecarFiles();
+  }
+
+  try {
+    return tryOpenAndVerifyDb();
+  } catch (err2: any) {
+    console.warn('[SQLite Recovery] Ficheiro DB corrompido, a recriar base SQLite limpa:', err2?.message || err2);
+    removeWalSidecarFiles();
+    try {
+      if (fs.existsSync(DB_PATH)) {
+        fs.unlinkSync(DB_PATH);
+      }
+    } catch {}
+    return tryOpenAndVerifyDb();
+  }
+}
+
+export const sqlite = openHealthySqliteDatabase();
 
 // Inicialização de Tabelas Relacionais com Tipagem Estrita
 export function initSqliteTables() {
@@ -477,6 +522,9 @@ export function syncDatabaseToSqlite(dbData: any): { success: boolean; count: nu
   });
 
   transaction();
+  try {
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {}
   return { success: true, count };
 }
 

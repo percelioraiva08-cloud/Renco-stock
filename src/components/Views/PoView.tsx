@@ -220,35 +220,47 @@ export const PoView: React.FC<PoViewProps> = ({ userRole, onPoConfirmed }) => {
     setExportSuccessFile(null);
     setShowRawText(false);
 
-    const editable: EditableProposalRow[] = (res.lines || []).map((p: PoMatchedLineProposal) => ({
-      lineIndex: p.lineIndex,
-      skip: p.matchStatus === 'SKIPPED',
-      matchStatus: p.matchStatus,
-      matchReason:
-        p.selectedCandidate?.matchReasons?.join(' · ') ||
-        (p.matchStatus === 'AMBIGUOUS'
-          ? t('po.statusAmbiguous')
-          : p.matchStatus === 'UNMATCHED'
-            ? t('po.statusUnmatched')
-            : t('po.statusMatched')),
-      selectedCandidate: p.selectedCandidate,
-      candidates: p.candidates || [],
-      serverDivergences: p.divergences || [],
-      rdaNoHint: p.extracted.rdaRef || res.header.rdaNo || '',
-      description: p.extracted.description || '',
-      partNumber: p.extracted.partNumber || '',
-      quantity: numToInput(p.extracted.quantity),
-      unit: p.extracted.unit || '',
-      unitPriceExclVat: numToInput(p.extracted.unitPriceExclVat),
-      totalPriceExclVat: numToInput(p.extracted.totalExclVat),
-      deliveryDate: p.extracted.deliveryDate || res.header.deliveryDate || '',
-      project: p.extracted.project || res.header.project || '',
-      assetNo: p.extracted.assetNo || res.header.assetNo || '',
-      equipment: p.extracted.equipment || res.header.equipment || '',
-      supplierName: res.header.supplier || '',
-      poNo: res.header.poNo || '',
-      poDate: res.header.poDate || '',
-    }));
+    const usedLineIndices = new Set<number>();
+    const editable: EditableProposalRow[] = (res.lines || []).map((p: PoMatchedLineProposal, idx: number) => {
+      let resolvedLineIndex =
+        Number.isFinite(Number(p.lineIndex)) && Number(p.lineIndex) > 0
+          ? Number(p.lineIndex)
+          : idx + 1;
+      while (usedLineIndices.has(resolvedLineIndex)) {
+        resolvedLineIndex += 1;
+      }
+      usedLineIndices.add(resolvedLineIndex);
+
+      return {
+        lineIndex: resolvedLineIndex,
+        skip: p.matchStatus === 'SKIPPED',
+        matchStatus: p.matchStatus,
+        matchReason:
+          p.selectedCandidate?.matchReasons?.join(' · ') ||
+          (p.matchStatus === 'AMBIGUOUS'
+            ? t('po.statusAmbiguous')
+            : p.matchStatus === 'UNMATCHED'
+              ? t('po.statusUnmatched')
+              : t('po.statusMatched')),
+        selectedCandidate: p.selectedCandidate,
+        candidates: p.candidates || [],
+        serverDivergences: p.divergences || [],
+        rdaNoHint: p.extracted.rdaRef || res.header.rdaNo || '',
+        description: p.extracted.description || '',
+        partNumber: p.extracted.partNumber || '',
+        quantity: numToInput(p.extracted.quantity),
+        unit: p.extracted.unit || '',
+        unitPriceExclVat: numToInput(p.extracted.unitPriceExclVat),
+        totalPriceExclVat: numToInput(p.extracted.totalExclVat),
+        deliveryDate: p.extracted.deliveryDate || res.header.deliveryDate || '',
+        project: p.extracted.project || res.header.project || '',
+        assetNo: p.extracted.assetNo || res.header.assetNo || '',
+        equipment: p.extracted.equipment || res.header.equipment || '',
+        supplierName: res.header.supplier || '',
+        poNo: res.header.poNo || '',
+        poDate: res.header.poDate || '',
+      };
+    });
     setRows(editable);
   };
 
@@ -1277,7 +1289,7 @@ export const PoView: React.FC<PoViewProps> = ({ userRole, onPoConfirmed }) => {
                   </span>
                 </div>
 
-                {rows.map((row) => {
+                {rows.map((row, rowIdx) => {
                   const cand = row.selectedCandidate;
                   const isDupTarget =
                     !row.skip &&
@@ -1386,7 +1398,7 @@ export const PoView: React.FC<PoViewProps> = ({ userRole, onPoConfirmed }) => {
 
                   return (
                     <article
-                      key={row.lineIndex}
+                      key={`po-row-${row.lineIndex}-${rowIdx}`}
                       className={`rounded-xl border bg-white dark:bg-slate-900 overflow-hidden transition ${
                         row.skip
                           ? 'border-slate-200 dark:border-slate-800 opacity-60'
