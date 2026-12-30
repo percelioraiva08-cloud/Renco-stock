@@ -109,23 +109,36 @@ export function useFileUpdateChecker(
         return false;
       }
 
-      // Comparação estrita de timestamps para evitar substituição da base por ficheiros antigos do servidor
+      // Comparação de timestamps protegendo edições offline locais genuinamente mais recentes (> 2 min),
+      // sem bloquear atualizações por pequena diferença de relógio quando o contentHash mudou.
       const serverTimeStr = status.lastSavedAt || status.lastModified;
       const localTimeStr = localDb?.lastSavedAt || localDb?.fixedAt || localDb?.lastSyncTime;
       const sTime = serverTimeStr ? new Date(serverTimeStr).getTime() : 0;
       const lTime = localTimeStr ? new Date(localTimeStr).getTime() : 0;
 
-      // Se os dados locais forem mais recentes ou iguais ao ficheiro no servidor, nunca substitui
+      const hasDifferentHash = Boolean(
+        status.contentHash && localDb?.contentHash && status.contentHash !== localDb.contentHash
+      );
+
+      // Se os dados locais forem significativamente mais recentes (> 2 min) que o servidor, nunca substitui
+      if (lTime > 0 && sTime > 0 && lTime - sTime > 120000) {
+        return false;
+      }
+
+      // Se o hash mudou e o relógio local não está > 2 min à frente, aceita a nova versão do servidor
+      if (hasDifferentHash) {
+        return true;
+      }
+
+      // Sem hash distinto: só substitui se o servidor for estritamente mais recente (> 1.5s) ou se o cliente estiver vazio/sem data
       if (lTime > 0 && sTime > 0 && lTime >= sTime) {
         return false;
       }
 
-      // Se a data do servidor for estritamente mais recente que a local (diferença > 1.5s)
       if (sTime > 0 && lTime > 0 && sTime - lTime > 1500) {
         return true;
       }
 
-      // Se o servidor tiver dados e o cliente estiver sem dados/sem data local
       if (localStocks === 0 || (sTime > 0 && !lTime)) {
         return true;
       }

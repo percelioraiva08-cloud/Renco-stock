@@ -1574,8 +1574,13 @@ export async function fetchMasterDatabaseStatus(bypassCache = false): Promise<Ma
   }
 
   masterStatusInFlightPromise = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
     try {
-      const res = await fetch(`/api/master-database/status?_t=${Date.now()}`);
+      const res = await fetch(`/api/master-database/status?_t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: controller?.signal,
+      });
       if (!res.ok) return null;
       const json = await res.json();
       if (json.success && json.hasMaster) {
@@ -1587,6 +1592,7 @@ export async function fetchMasterDatabaseStatus(bypassCache = false): Promise<Ma
     } catch {
       return null;
     } finally {
+      if (timer) clearTimeout(timer);
       masterStatusInFlightPromise = null;
     }
   })();
@@ -1620,8 +1626,13 @@ export async function fetchDatabaseIntegrity(): Promise<DatabaseIntegrityStatus 
  * Obtém a Base de Dados Mestre Fixa do Servidor
  */
 export async function fetchMasterDatabaseFromServer(): Promise<SheetsDatabase | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 35000) : null;
   try {
-    const res = await fetch(`/api/master-database?_t=${Date.now()}`, { cache: 'no-store' });
+    const res = await fetch(`/api/master-database?_t=${Date.now()}`, {
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
     if (!res.ok) return null;
     const json = await res.json();
     if (json.success && json.hasMaster && json.data) {
@@ -1643,6 +1654,8 @@ export async function fetchMasterDatabaseFromServer(): Promise<SheetsDatabase | 
     return null;
   } catch {
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -3278,12 +3291,23 @@ export async function syncFromGoogleSheets(url?: string): Promise<SyncResult> {
 
   // Blazing Fast Batch Sync Request: Tenta primeiro obter todos os armazéns numa única requisição otimizada ao servidor
   try {
-    const batchRes = await fetch('/api/warehouses/sync-all', { method: 'POST' });
+    const batchController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const batchTimer = batchController ? setTimeout(() => batchController.abort(), 92000) : null;
+    let batchRes: Response;
+    try {
+      batchRes = await fetch('/api/warehouses/sync-all', {
+        method: 'POST',
+        signal: batchController?.signal,
+      });
+    } finally {
+      if (batchTimer) clearTimeout(batchTimer);
+    }
+
     const batchJson = await batchRes.json().catch(() => null);
     if (batchJson && batchJson.warehouseResults) {
       lastWarehouseSyncResults = batchJson.warehouseResults;
     }
-    if (batchRes.ok && batchJson && batchJson.success && batchJson.data) {
+    if (batchRes.status !== 202 && batchRes.ok && batchJson && batchJson.success && batchJson.data) {
       // Limpa resíduos antigos da tabela de stock no localStorage antes de gravar a nova valorização
       clearStockTableLocalStorageCache({ warehouse: 'ALL', resetInMemoryStocks: false });
 
@@ -3312,8 +3336,27 @@ export async function syncFromGoogleSheets(url?: string): Promise<SyncResult> {
       );
       return { success: true, data: finalMerged };
     }
-  } catch (e) {
-    console.warn('[Batch Sync Fallback] Falha no batch sync otimizado, usando paralelo:', e);
+
+    // Se o servidor devolveu 202/pending ou timeout de gateway enquanto sincroniza em segundo plano,
+    // aguarda brevemente a conclusão no servidor (SSE atualizará automaticamente) e lê o estado mais recente
+    if (batchRes.status === 202 || batchRes.status === 504 || batchJson?.inProgress) {
+      const serverMaster = await fetchMasterDatabaseFromServer();
+      if (serverMaster && serverMaster.stocks && serverMaster.stocks.length > 0) {
+        const finalMaster = preserveMasterEquipamentosOnDb(serverMaster);
+        saveCachedDatabase(finalMaster, false);
+        return { success: true, data: finalMaster };
+      }
+    }
+  } catch (e: any) {
+    console.warn('[Batch Sync Fallback] Batch sync interrompido ou indisponível:', e?.message || e);
+    if (e?.name === 'AbortError') {
+      const serverMaster = await fetchMasterDatabaseFromServer();
+      if (serverMaster && serverMaster.stocks && serverMaster.stocks.length > 0) {
+        const finalMaster = preserveMasterEquipamentosOnDb(serverMaster);
+        saveCachedDatabase(finalMaster, false);
+        return { success: true, data: finalMaster };
+      }
+    }
   }
 
   const savedWarehouseUrls = getSavedWarehouseWebAppUrls();

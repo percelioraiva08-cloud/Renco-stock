@@ -111,10 +111,12 @@
               }
             }
 
-            function triggerForceReload() {
+            function triggerForceReload(targetVer) {
               try {
-                // Force-reload compatível com browsers que aceitam ou ignoram o argumento boolean
-                window.location.reload(true);
+                window.__rencoBypassBeforeUnload = true;
+                var url = new URL(window.location.href);
+                url.searchParams.set('v', String(targetVer || Date.now()));
+                window.location.replace(url.pathname + url.search + url.hash);
               } catch (_) {
                 window.location.reload();
               }
@@ -135,15 +137,19 @@
               if (!injectedVersion) return;
 
               versionCheckInFlight = true;
+              var abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+              var abortTimer = abortCtrl ? setTimeout(function() { try { abortCtrl.abort(); } catch (_) {} }, 4500) : null;
               fetch('/version.json?_ts=' + Date.now(), {
                 method: 'GET',
                 cache: 'no-store',
+                signal: abortCtrl ? abortCtrl.signal : undefined,
                 headers: {
                   'Cache-Control': 'no-cache, no-store, must-revalidate',
                   'Pragma': 'no-cache'
                 }
               })
                 .then(function(res) {
+                  if (abortTimer) clearTimeout(abortTimer);
                   if (!res || !res.ok) return null;
                   return res.json();
                 })
@@ -152,9 +158,11 @@
                   if (!remoteVersion || remoteVersion === 'unknown') return;
 
                   if (remoteVersion === injectedVersion) {
+                    window.__RENCO_SW_UPDATE_WAITING__ = false;
                     try {
                       sessionStorage.removeItem('renco_html_force_reload_target');
                       sessionStorage.removeItem('renco_html_force_reload_count');
+                      window.dispatchEvent(new CustomEvent('renco:sw-up-to-date'));
                     } catch (_) {}
                     return;
                   }
@@ -181,6 +189,7 @@
 
                   window.__rencoAllowSwReload = true;
                   window.__rencoSwReloadStarted = true;
+                  window.__rencoBypassBeforeUnload = true;
                   console.log(
                     '[VERSION][HTML] Divergência detetada (' + reason + '): build=' + injectedVersion + ', servidor=' + remoteVersion + '. A limpar cache e executar force-reload.'
                   );
@@ -203,11 +212,16 @@
                         }).catch(function() {})
                       : Promise.resolve();
 
-                  clearCachesPromise.then(function() {
-                    triggerForceReload();
+                  Promise.race([
+                    clearCachesPromise,
+                    new Promise(function(resolve) { setTimeout(resolve, 1200); })
+                  ]).then(function() {
+                    triggerForceReload(remoteVersion);
                   });
                 })
-                .catch(function() {})
+                .catch(function() {
+                  if (abortTimer) clearTimeout(abortTimer);
+                })
                 .finally(function() {
                   versionCheckInFlight = false;
                 });
@@ -230,8 +244,7 @@
               if (hadController && window.__rencoAllowSwReload && !window.__rencoSwReloadStarted) {
                 console.log('[SESSION] motivo: atualização do SW aplicada');
               } else if (hadController && !window.__rencoSwReloadStarted) {
-                console.log('[SESSION] motivo: novo Service Worker em controlo (a validar version.json e exibir notificação)');
-                notifySwUpdateWaiting(window.__RENCO_SW_REG__);
+                console.log('[SESSION] motivo: novo Service Worker em controlo (a validar version.json)');
                 verifyRemoteVersionAndForceReload('sw_controllerchange', window.__RENCO_SW_REG__);
               }
             });
@@ -240,7 +253,6 @@
             navigator.serviceWorker.addEventListener('message', function(event) {
               if (event && event.data && event.data.type === 'SW_UPDATED') {
                 if (hadController && !window.__rencoSwReloadStarted) {
-                  notifySwUpdateWaiting(window.__RENCO_SW_REG__);
                   verifyRemoteVersionAndForceReload('sw_message_updated', window.__RENCO_SW_REG__);
                 }
               }

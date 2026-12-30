@@ -229,11 +229,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleForceAppReload = async () => {
     setIsForcingReload(true);
-    const targetVer =
-      versionCheckFeedback?.serverVersion || `${runningAppVersion}-${Date.now().toString(36)}`;
-    await applyAppUpdateAndReload(targetVer, 'atualização manual e limpeza de cache nas definições', {
-      unregisterSw: true,
-    });
+    const safetyReset = setTimeout(() => setIsForcingReload(false), 4000);
+    try {
+      const targetVer =
+        versionCheckFeedback?.serverVersion || `${runningAppVersion}-${Date.now().toString(36)}`;
+      await applyAppUpdateAndReload(targetVer, 'atualização manual e limpeza de cache nas definições', {
+        unregisterSw: true,
+        isManual: true,
+      });
+    } finally {
+      clearTimeout(safetyReset);
+      setIsForcingReload(false);
+    }
   };
 
   // Estado para Taxa de Câmbio (EUR € / MZN)

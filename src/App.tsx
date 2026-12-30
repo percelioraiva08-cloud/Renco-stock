@@ -490,6 +490,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   // Ref e função centralizada para aplicar atualizações na Base de Dados prevenindo condições de corrida
   const dbVersionRef = useRef<number>(0);
   const appliedSignatureRef = useRef<string>('');
+  const appliedContentHashRef = useRef<string>('');
 
   const applyDatabase = useCallback((db: SheetsDatabase, source: string, force: boolean = false) => {
     if (!db || !Array.isArray(db.stocks) || db.stocks.length === 0) {
@@ -517,19 +518,24 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     }
 
     const effectiveTs = ts > 0 ? ts : Date.now();
-    const dbSig = `${db.contentHash || ''}|${db.fileVersion || ''}|${db.stocks.length}|${db.entradas?.length || 0}|${db.saidas?.length || 0}|${db.rda?.length || 0}|${effectiveTs}`;
+    const incomingHash = String(db.contentHash || '').trim();
+    const hashChanged = Boolean(incomingHash && incomingHash !== appliedContentHashRef.current);
+    const dbSig = `${incomingHash}|${db.fileVersion || ''}|${db.stocks.length}|${db.entradas?.length || 0}|${db.saidas?.length || 0}|${db.rda?.length || 0}|${effectiveTs}`;
 
-    if (!force && dbSig === appliedSignatureRef.current) {
+    if (!force && !hashChanged && dbSig === appliedSignatureRef.current) {
       return;
     }
 
-    if (!force && effectiveTs < dbVersionRef.current) {
+    if (!force && !hashChanged && effectiveTs < dbVersionRef.current) {
       console.log('[DB] Ignorado por timestamp antigo:', source, effectiveTs, '<', dbVersionRef.current);
       return;
     }
 
-    dbVersionRef.current = force ? Math.max(effectiveTs, Date.now()) : effectiveTs;
+    dbVersionRef.current = effectiveTs;
     appliedSignatureRef.current = dbSig;
+    if (incomingHash) {
+      appliedContentHashRef.current = incomingHash;
+    }
 
     logDbSrc(db, source);
     console.log('[DB] aplicado', source, db.stocks.length, new Date().toISOString());
@@ -694,7 +700,8 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   const [importEquipamentosMode, setImportEquipamentosMode] = useState<'upload' | 'restore'>('upload');
   const [importEquipamentosInitialFile, setImportEquipamentosInitialFile] = useState<File | null>(null);
 
-  // Proteção contra perda de trabalho: deteta formulários abertos ou operações pendentes
+  // Proteção contra perda de trabalho: deteta apenas formulários abertos ou fila offline pendente
+  // (sincronização de leitura em segundo plano nunca deve bloquear atualização da aplicação)
   const hasUnsavedWork = Boolean(
     isEntradaModalOpen ||
       isSaidaModalOpen ||
@@ -702,7 +709,6 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
       isTransferModalOpen ||
       isExcelModalOpen ||
       queueCount > 0 ||
-      isSyncing ||
       isProcessingQueue
   );
   const hasUnsavedWorkRef = useRef(hasUnsavedWork);
@@ -717,10 +723,13 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   appUpdateLoopBlockedRef.current = appUpdateLoopBlocked;
   const lastActivityAtRef = useRef<number>(authService.getLastActivityTimestamp() || Date.now());
 
-  // Evento beforeunload APENAS quando houver formulários abertos ou dados por sincronizar
+  // Evento beforeunload APENAS quando houver formulários abertos ou dados por sincronizar (e sem bypass ativo de atualização)
   useEffect(() => {
     if (!hasUnsavedWork) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (typeof window !== 'undefined' && (window as any).__rencoBypassBeforeUnload) {
+        return;
+      }
       e.preventDefault();
       e.returnValue = '';
     };
@@ -747,15 +756,17 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
       }
 
       const targetVer = explicitTargetVersion || serverAppVersionRef.current || '';
+      setAppUpdateLoopBlocked(false);
       setIsUpdatingApp(true);
       setTimeout(() => setIsUpdatingApp(false), 4000);
-      void applyAppUpdateAndReload(targetVer, reason, { unregisterSw: true });
+      void applyAppUpdateAndReload(targetVer, reason, { unregisterSw: true, isManual: true });
     },
     []
   );
 
   // Botão manual sempre acessível para limpar cache/Service Worker e forçar atualização da app
   const handleManualForceAppUpdate = useCallback(() => {
+    setAppUpdateLoopBlocked(false);
     setIsUpdatingApp(true);
     setTimeout(() => setIsUpdatingApp(false), 4000);
     const targetVer =
@@ -763,7 +774,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     void applyAppUpdateAndReload(
       targetVer,
       'atualização manual e limpeza de cache do Service Worker pelo utilizador',
-      { unregisterSw: true }
+      { unregisterSw: true, isManual: true }
     );
   }, []);
 
@@ -808,7 +819,13 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
           setServerAppVersion(result.serverVersion);
         } else {
           setAppUpdateLoopBlocked(false);
-          if (!swUpdateDetectedRef.current) {
+          if (result.decision === 'atualizada') {
+            setSwUpdateDetected(false);
+            setHasAppUpdate(false);
+            try {
+              (window as any).__RENCO_SW_UPDATE_WAITING__ = false;
+            } catch {}
+          } else if (!swUpdateDetectedRef.current) {
             setHasAppUpdate(false);
           }
           if (result.serverVersion) {
@@ -856,9 +873,16 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
       void verifyVersion();
     };
 
+    const onSwUpToDate = () => {
+      setSwUpdateDetected(false);
+      setHasAppUpdate(false);
+      setAppUpdateLoopBlocked(false);
+    };
+
     window.addEventListener('focus', onWindowFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('renco:sw-update-available', onSwUpdateWaiting);
+    window.addEventListener('renco:sw-up-to-date', onSwUpToDate);
 
     const versionInterval = setInterval(() => {
       void verifyVersion();
@@ -869,6 +893,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('renco:sw-update-available', onSwUpdateWaiting);
+      window.removeEventListener('renco:sw-up-to-date', onSwUpToDate);
       clearInterval(versionInterval);
     };
   }, []);
@@ -937,7 +962,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   // Callback disparado AUTOMATICAMENTE assim que uma nova versão/atualização for detetada (sem precisar de clique)
   const handleAutoUpdateApplied = useCallback((freshDb: SheetsDatabase, serverStatus?: MasterFileStatus | null) => {
     if (freshDb && freshDb.stocks && freshDb.stocks.length > 0) {
-      applyDatabase(freshDb, 'handleAutoUpdateApplied');
+      applyDatabase(freshDb, 'handleAutoUpdateApplied', true);
       try {
         if ("vibrate" in navigator) navigator.vibrate([25, 40, 25]);
       } catch {}
@@ -1498,6 +1523,14 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
     if (!silent) {
       setIsManualSyncing(true);
     }
+    const syncSafetyTimer = setTimeout(() => {
+      if (isSyncingRef.current) {
+        console.warn('[handleSync] Libertação preventiva de bloqueio de sincronização após 110s.');
+        isSyncingRef.current = false;
+        setIsSyncing(false);
+        setIsManualSyncing(false);
+      }
+    }, 110000);
     try {
       // 1. Processa imediatamente qualquer operação em fila pendente
       if (webAppUrl) {
@@ -1598,6 +1631,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
         });
       }
     } finally {
+      clearTimeout(syncSafetyTimer);
       isSyncingRef.current = false;
       setIsSyncing(false);
       setIsManualSyncing(false);
@@ -2854,7 +2888,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
         queueCount={queueCount}
         onProcessQueue={handleProcessSyncQueue}
         hasUpdateAvailable={hasAppUpdate}
-        isApplyingUpdate={false}
+        isApplyingUpdate={fileUpdate.isApplying}
         onApplyUpdate={handleApplyFileUpdate}
         hasAppUpdate={hasAppUpdate}
         isUpdatingApp={isUpdatingApp}
@@ -2973,8 +3007,8 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
                 queueCount={queueCount}
                 isFixedDatabase={Boolean(database.isFixedDatabase)}
                 fixedFileName={database.fixedFileName || 'Arquivo Fixo Armazém'}
-                hasUpdateAvailable={false}
-                isApplyingUpdate={false}
+                hasUpdateAvailable={fileUpdate.hasUpdate}
+                isApplyingUpdate={fileUpdate.isApplying}
                 onApplyUpdate={handleApplyFileUpdate}
               />
 
@@ -3044,8 +3078,8 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
                 userRole={userRole}
                 initialFilterStatus={inventoryFilterStatus}
                 initialFilterCategory={inventoryFilterCategory}
-                hasUpdateAvailable={false}
-                isApplyingUpdate={false}
+                hasUpdateAvailable={fileUpdate.hasUpdate}
+                isApplyingUpdate={fileUpdate.isApplying}
                 onApplyUpdate={handleApplyFileUpdate}
                 userName={userName}
                 onUpdateStock={handleUpdateStock}

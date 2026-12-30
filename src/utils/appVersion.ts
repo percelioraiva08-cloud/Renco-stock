@@ -123,11 +123,17 @@ function getRetryState(): { count: number; target: string } {
   }
 }
 
-function clearRetryState(): void {
+export function clearAppUpdateRetryState(): void {
   try {
     sessionStorage.removeItem(RETRY_COUNT_KEY);
     sessionStorage.removeItem(RETRY_TARGET_KEY);
+    sessionStorage.removeItem('renco_html_force_reload_count');
+    sessionStorage.removeItem('renco_html_force_reload_target');
   } catch {}
+}
+
+function clearRetryState(): void {
+  clearAppUpdateRetryState();
 }
 
 /**
@@ -292,25 +298,29 @@ function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T)
 export async function applyAppUpdateAndReload(
   targetVersion: string,
   reason: string,
-  options?: { unregisterSw?: boolean }
+  options?: { unregisterSw?: boolean; isManual?: boolean }
 ): Promise<void> {
   if (typeof window === 'undefined') return;
 
   const cleanTarget = (targetVersion || '').trim() || String(Date.now());
   console.log(`[SESSION] motivo: ${reason} (destino=${cleanTarget})`);
 
-  // Atualizar contador de tentativas em sessionStorage para impedir loops infinitos
   try {
-    const retry = getRetryState();
-    const nextCount = retry.target === cleanTarget ? retry.count + 1 : 1;
-    sessionStorage.setItem(RETRY_TARGET_KEY, cleanTarget);
-    sessionStorage.setItem(RETRY_COUNT_KEY, String(nextCount));
+    if (options?.isManual) {
+      clearAppUpdateRetryState();
+    } else {
+      const retry = getRetryState();
+      const nextCount = retry.target === cleanTarget ? retry.count + 1 : 1;
+      sessionStorage.setItem(RETRY_TARGET_KEY, cleanTarget);
+      sessionStorage.setItem(RETRY_COUNT_KEY, String(nextCount));
+    }
     sessionStorage.setItem(PENDING_UPDATED_TOAST_KEY, cleanTarget);
   } catch {}
 
   try {
     (window as any).__rencoAllowSwReload = true;
     (window as any).__rencoSwReloadStarted = true;
+    (window as any).__rencoBypassBeforeUnload = true;
   } catch {}
 
   const cleanupTask = async () => {

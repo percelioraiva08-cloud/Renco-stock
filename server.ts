@@ -4298,11 +4298,79 @@ async function startServer() {
       }
     };
 
-    // Primeira tentativa com timeout alargado de 75s; se falhar por timeout/rede, faz 1 nova tentativa de 90s
-    const first = await attemptFetch(75000);
+    // Timeout de 90s para comportar folhas grandes (ex: Pemba ~7.4MB / 45-70s); repete uma vez se falhar por erro de rede
+    const first = await attemptFetch(90000);
     if (first.success) return first;
+    if (/abort|timeout/i.test(String(first.error || ''))) {
+      return first;
+    }
     console.warn(`[syncWarehouseWithSheets] ${whKey} falhou na 1ª tentativa (${first.error}). A tentar novamente...`);
     return await attemptFetch(90000);
+  }
+
+  let inFlightFullSheetsSync: Promise<{
+    anySuccess: boolean;
+    allSucceeded: boolean;
+    warehouseResults: Record<'PEMBA' | 'AFUNGI' | 'MAPUTO', { success: boolean; itemCount?: number; totalValuationEUR?: number; error?: string }>;
+    consolidated: any;
+    freshMaster: any;
+  }> | null = null;
+
+  function runSharedFullSheetsSync(reason: string) {
+    if (inFlightFullSheetsSync) {
+      return inFlightFullSheetsSync;
+    }
+
+    inFlightFullSheetsSync = (async () => {
+      const results = await Promise.allSettled([
+        syncWarehouseWithSheets('PEMBA'),
+        syncWarehouseWithSheets('AFUNGI'),
+        syncWarehouseWithSheets('MAPUTO'),
+      ]);
+
+      const pembaRes = results[0].status === 'fulfilled' ? results[0].value : { success: false, error: String(results[0].reason) };
+      const afungiRes = results[1].status === 'fulfilled' ? results[1].value : { success: false, error: String(results[1].reason) };
+      const maputoRes = results[2].status === 'fulfilled' ? results[2].value : { success: false, error: String(results[2].reason) };
+
+      const anySuccess = pembaRes.success || afungiRes.success || maputoRes.success;
+      const allSucceeded = pembaRes.success && afungiRes.success && maputoRes.success;
+
+      let consolidated: any = null;
+      let freshMaster: any = null;
+
+      if (anySuccess) {
+        warehouseSyncCache.clear();
+        const locked = await runWithMasterDbLock(() => {
+          const c = syncAllWarehousesToMaster();
+          const fm = getCachedOrFreshMasterData();
+          return { consolidated: c, freshMaster: fm };
+        });
+        consolidated = locked.consolidated;
+        freshMaster = locked.freshMaster;
+        if (freshMaster?.status) {
+          broadcastMasterDatabaseUpdate(freshMaster.status);
+          console.log(
+            `[Server Sync Google Sheets] (${reason}) Concluído: ${freshMaster.status.totalItems || 0} SKUs, Total EUR=${freshMaster.status.totalValuationEUR || 0} €`
+          );
+        }
+      }
+
+      return {
+        anySuccess,
+        allSucceeded,
+        warehouseResults: {
+          PEMBA: pembaRes,
+          AFUNGI: afungiRes,
+          MAPUTO: maputoRes,
+        },
+        consolidated,
+        freshMaster,
+      };
+    })().finally(() => {
+      inFlightFullSheetsSync = null;
+    });
+
+    return inFlightFullSheetsSync;
   }
 
   // Sincronização individual de um Armazém específico com a nuvem Google Sheets
@@ -4335,38 +4403,37 @@ async function startServer() {
   // 5. Forçar Sincronização Federada Concorrente Completa (Pemba + Afungi + Maputo)
   app.post('/api/warehouses/sync-all', async (_req: Request, res: Response) => {
     try {
-      const results = await Promise.allSettled([
-        syncWarehouseWithSheets('PEMBA'),
-        syncWarehouseWithSheets('AFUNGI'),
-        syncWarehouseWithSheets('MAPUTO'),
+      const syncPromise = runSharedFullSheetsSync('Sincronização Solicitada (sync-all)');
+      const outcome = await Promise.race([
+        syncPromise.then((value) => ({ timedOut: false as const, value })),
+        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 85000)),
       ]);
 
-      const pembaRes = results[0].status === 'fulfilled' ? results[0].value : { success: false, error: String(results[0].reason) };
-      const afungiRes = results[1].status === 'fulfilled' ? results[1].value : { success: false, error: String(results[1].reason) };
-      const maputoRes = results[2].status === 'fulfilled' ? results[2].value : { success: false, error: String(results[2].reason) };
+      if (!('value' in outcome)) {
+        const cached = getCachedOrFreshMasterData();
+        res.status(202).json({
+          success: Boolean(cached?.parsed),
+          inProgress: true,
+          message: 'Sincronização em curso no servidor — a base atualizada será enviada automaticamente.',
+          status: cached?.status,
+          data: cached?.parsed && cached?.status?.contentHash
+            ? { ...cached.parsed, contentHash: cached.status.contentHash, tabHashes: cached.status.tabHashes, fileVersion: cached.status.version }
+            : cached?.parsed,
+        });
+        return;
+      }
 
-      const anySuccess = pembaRes.success || afungiRes.success || maputoRes.success;
-      const allSucceeded = pembaRes.success && afungiRes.success && maputoRes.success;
+      const { anySuccess, allSucceeded, warehouseResults, consolidated, freshMaster } = outcome.value;
 
       if (!anySuccess) {
         res.status(502).json({
           success: false,
           allSucceeded: false,
           error: 'Nenhum dos armazéns respondeu ao Google Sheets. Verifique a ligação à internet ou permissões dos Scripts.',
-          warehouseResults: {
-            PEMBA: pembaRes,
-            AFUNGI: afungiRes,
-            MAPUTO: maputoRes,
-          },
+          warehouseResults,
         });
         return;
       }
-
-      const { consolidated, freshMaster } = await runWithMasterDbLock(() => {
-        const c = syncAllWarehousesToMaster();
-        const fm = getCachedOrFreshMasterData();
-        return { consolidated: c, freshMaster: fm };
-      });
 
       res.json({
         success: true,
@@ -4374,11 +4441,7 @@ async function startServer() {
         message: allSucceeded
           ? 'Sincronização federada em paralelo concluída com sucesso entre Pemba, Afungi e Maputo.'
           : 'Sincronização concluída parcialmente — verifique armazéns que falharam.',
-        warehouseResults: {
-          PEMBA: pembaRes,
-          AFUNGI: afungiRes,
-          MAPUTO: maputoRes,
-        },
+        warehouseResults,
         status: freshMaster?.status,
         consolidatedCounts: {
           stocks: consolidated.stocks.length,
@@ -7598,25 +7661,7 @@ async function startServer() {
     if (isServerAutoSyncRunning) return;
     isServerAutoSyncRunning = true;
     try {
-      const results = await Promise.allSettled([
-        syncWarehouseWithSheets('PEMBA'),
-        syncWarehouseWithSheets('AFUNGI'),
-        syncWarehouseWithSheets('MAPUTO'),
-      ]);
-      const anySuccess = results.some((r) => r.status === 'fulfilled' && r.value.success);
-      if (anySuccess) {
-        warehouseSyncCache.clear();
-        await runWithMasterDbLock(() => {
-          syncAllWarehousesToMaster();
-        });
-        const freshStatus = getCachedOrFreshMasterData()?.status;
-        if (freshStatus) {
-          broadcastMasterDatabaseUpdate(freshStatus);
-          console.log(
-            `[Server AutoSync Google Sheets] (${reason}) Concluído: ${freshStatus.totalItems || 0} SKUs, Total EUR=${freshStatus.totalValuationEUR || 0} €`
-          );
-        }
-      }
+      await runSharedFullSheetsSync(reason);
     } catch (err) {
       console.warn(`[Server AutoSync Google Sheets] (${reason}) Erro:`, err);
     } finally {

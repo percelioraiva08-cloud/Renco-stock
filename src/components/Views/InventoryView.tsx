@@ -1525,6 +1525,17 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
                     <span className="bg-amber-400 text-slate-950 text-[9px] px-1 py-0.2 rounded font-extrabold uppercase">
                       {t('common.new')}</span>
                   </button>
+                ) : userRole === 'ADMIN' && onSync ? (
+                  <button
+                    type="button"
+                    onClick={onSync}
+                    disabled={isSyncing}
+                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition shadow-xs disabled:opacity-60 cursor-pointer"
+                    title={t('ops.syncWithSheets')}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">{isSyncing ? t('settings.updating') : t('inventory.syncSheet')}</span>
+                  </button>
                 ) : onApplyUpdate ? (
                   <button
                     type="button"
@@ -1537,17 +1548,6 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
                     <span className="hidden sm:inline">
                       {isApplyingUpdate || isSyncing ? t('settings.updating') : t('topbar.updateData')}
                     </span>
-                  </button>
-                ) : userRole === 'ADMIN' && onSync ? (
-                  <button
-                    type="button"
-                    onClick={onSync}
-                    disabled={isSyncing}
-                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition shadow-xs disabled:opacity-60 cursor-pointer"
-                    title={t('ops.syncWithSheets')}
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                    <span className="hidden sm:inline">{t('inventory.syncSheet')}</span>
                   </button>
                 ) : null}
               </div>
