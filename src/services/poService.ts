@@ -39,14 +39,38 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
 
 export const poService = {
   async extractPoPdf(file: File): Promise<PoExtractResponse> {
+    if (file.size > 31 * 1024 * 1024) {
+      throw new Error('O ficheiro PDF excede o limite de 31 MB permitido pelo servidor.');
+    }
     const headers = buildAuthHeaders(false);
     headers['Content-Type'] = 'application/pdf';
     headers['x-file-name'] = encodeURIComponent(file.name || 'po.pdf');
-    const res = await fetch('/api/po/extract', {
-      method: 'POST',
-      headers,
-      body: file,
-    });
+
+    const sendRequest = () =>
+      fetch('/api/po/extract', {
+        method: 'POST',
+        headers,
+        body: file,
+      });
+
+    let res: Response;
+    try {
+      res = await sendRequest();
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        await new Promise((r) => setTimeout(r, 1500));
+        res = await sendRequest();
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 1500));
+      res = await sendRequest();
+    }
+
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(
+        `Servidor indisponível ou em atualização ao ler o PDF (HTTP ${res.status}). Aguarde alguns segundos e tente novamente.`
+      );
+    }
+
     return parseJsonResponse<PoExtractResponse>(res);
   },
 

@@ -11,7 +11,7 @@ import type {
   PoExtractResponse,
   PoRdaCandidateSnapshot,
 } from '../src/types/po.ts';
-import { extractPoFromPdfLocally } from './poLocalExtractor.ts';
+import { extractPoFromPdfLocally, warmPoOcrEngine } from './poLocalExtractor.ts';
 import {
   findExistingPoUploadByPoNo,
   getDraftPdf,
@@ -154,6 +154,16 @@ async function pushRdaUpdateToAppsScript(params: {
 export function registerPoRoutes(app: Express, deps: PoRoutesDeps): void {
   initPoTables();
 
+  // Pre-warm OCR worker shortly after server startup (non-blocking) to prevent first-upload cold-start timeouts
+  const warmTimer = setTimeout(() => {
+    try {
+      warmPoOcrEngine();
+    } catch {}
+  }, 6000);
+  if (typeof (warmTimer as any)?.unref === 'function') {
+    (warmTimer as any).unref();
+  }
+
   const requireAuthenticated = (req: Request, res: Response) => {
     const requester = deps.resolveRequesterFromHeaders(req);
     if (!requester) {
@@ -174,7 +184,7 @@ export function registerPoRoutes(app: Express, deps: PoRoutesDeps): void {
   // 1. Extract PO PDF locally on server (supports fast binary application/pdf AND JSON pdfBase64)
   app.post(
     '/api/po/extract',
-    express.raw({ type: 'application/pdf', limit: '50mb' }),
+    express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '50mb' }),
     async (req: Request, res: Response) => {
       try {
         const requester = requireAuthenticated(req, res);
@@ -226,10 +236,18 @@ export function registerPoRoutes(app: Express, deps: PoRoutesDeps): void {
 
         const safeFileName = path.basename(rawFileName || 'po.pdf').slice(0, 180) || 'po.pdf';
 
-        const extracted = await extractPoFromPdfLocally({
-          pdfBuffer,
-          fileName: safeFileName,
-        });
+        const extracted = await Promise.race([
+          extractPoFromPdfLocally({
+            pdfBuffer,
+            fileName: safeFileName,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () => reject(new Error('Tempo limite excedido ao processar o PDF da PO. Tente um PDF com menos páginas.')),
+              115000
+            )
+          ),
+        ]);
 
         // Match extracted items against all existing RDAs (cached by master contentHash)
         const master = deps.getCachedOrFreshMasterData();
