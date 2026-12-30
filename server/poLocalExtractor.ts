@@ -5,7 +5,6 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import { promisify } from 'util';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import sharp from 'sharp';
 import { createWorker } from 'tesseract.js';
 import type {
   PoCurrency,
@@ -23,6 +22,72 @@ import {
 const execFileAsync = promisify(execFile);
 
 const MAX_PAGES_TO_PROCESS = 25;
+const MAX_OCR_PAGES = 10;
+const OCR_WAVE_1_LIMIT = 4;
+const PDFJS_PAGE_BATCH_SIZE = 6;
+const OCR_IDLE_TERMINATE_MS = 5 * 60 * 1000;
+const TESSDATA_CACHE_DIR = path.join(process.cwd(), 'data', 'tessdata');
+
+type TesseractScheduler = Awaited<ReturnType<typeof import('tesseract.js')['createScheduler']>>;
+let sharedSchedulerPromise: Promise<TesseractScheduler> | null = null;
+let ocrIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleOcrIdleCleanup(): void {
+  if (ocrIdleTimer) clearTimeout(ocrIdleTimer);
+  ocrIdleTimer = setTimeout(() => {
+    ocrIdleTimer = null;
+    const pending = sharedSchedulerPromise;
+    sharedSchedulerPromise = null;
+    if (pending) {
+      pending
+        .then((sched) => sched.terminate())
+        .catch(() => {});
+    }
+  }, OCR_IDLE_TERMINATE_MS);
+  if (typeof (ocrIdleTimer as any)?.unref === 'function') {
+    (ocrIdleTimer as any).unref();
+  }
+}
+
+async function getWarmOcrScheduler(): Promise<TesseractScheduler> {
+  if (sharedSchedulerPromise) {
+    scheduleOcrIdleCleanup();
+    return sharedSchedulerPromise;
+  }
+
+  sharedSchedulerPromise = (async () => {
+    try {
+      fs.mkdirSync(TESSDATA_CACHE_DIR, { recursive: true });
+    } catch {}
+
+    const { createScheduler } = await import('tesseract.js');
+    const scheduler = createScheduler();
+    const workerCount = Math.min(2, Math.max(1, (os.cpus()?.length || 2) - 1));
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        const w = await createWorker(['eng', 'por'], 1, {
+          cachePath: TESSDATA_CACHE_DIR,
+        });
+        scheduler.addWorker(w);
+      })
+    );
+
+    scheduleOcrIdleCleanup();
+    return scheduler;
+  })().catch((err) => {
+    sharedSchedulerPromise = null;
+    throw err;
+  });
+
+  return sharedSchedulerPromise;
+}
+
+export function warmPoOcrEngine(): void {
+  void getWarmOcrScheduler().catch((err) => {
+    console.warn('[PO Local OCR] Pre-warm warn:', err?.message || err);
+  });
+}
 
 export interface LocalPdfExtractionResult {
   header: PoExtractedHeader;
@@ -93,32 +158,152 @@ function reconstructLinesFromTokens(tokens: PositionedTextToken[]): string[] {
     .filter(Boolean);
 }
 
-async function renderPageRangeWithGhostscript(
+function groupContiguousPages(pageNumbers: number[]): Array<{ start: number; end: number }> {
+  if (pageNumbers.length === 0) return [];
+  const sorted = [...new Set(pageNumbers)].sort((a, b) => a - b);
+  const ranges: Array<{ start: number; end: number }> = [];
+  let start = sorted[0];
+  let end = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === end + 1) {
+      end = sorted[i];
+    } else {
+      ranges.push({ start, end });
+      start = sorted[i];
+      end = sorted[i];
+    }
+  }
+  ranges.push({ start, end });
+  return ranges;
+}
+
+async function renderContiguousRangeWithGhostscript(
   pdfPath: string,
-  pageNumber: number,
-  outPngPath: string
-): Promise<boolean> {
+  firstPage: number,
+  lastPage: number,
+  tmpDir: string,
+  batchTag: string
+): Promise<Map<number, string>> {
+  const renderedMap = new Map<number, string>();
+  const outPattern = path.join(tmpDir, `${batchTag}_%04d.png`);
   try {
+    const cpuThreads = Math.min(4, Math.max(1, os.cpus()?.length || 2));
     await execFileAsync(
       'gs',
       [
         '-dNOPAUSE',
         '-dBATCH',
         '-q',
-        '-sDEVICE=png16m',
-        '-r200',
-        `-dFirstPage=${pageNumber}`,
-        `-dLastPage=${pageNumber}`,
-        `-sOutputFile=${outPngPath}`,
+        '-sDEVICE=pnggray',
+        '-r145',
+        `-dNumRenderingThreads=${cpuThreads}`,
+        '-dGraphicsAlphaBits=1',
+        '-dTextAlphaBits=1',
+        `-dFirstPage=${firstPage}`,
+        `-dLastPage=${lastPage}`,
+        `-sOutputFile=${outPattern}`,
         pdfPath,
       ],
-      { timeout: 25000 }
+      { timeout: 35000 }
     );
-    return fs.existsSync(outPngPath);
+
+    const count = lastPage - firstPage + 1;
+    for (let idx = 1; idx <= count; idx++) {
+      const actualPage = firstPage + (idx - 1);
+      const pngPath = path.join(tmpDir, `${batchTag}_${String(idx).padStart(4, '0')}.png`);
+      if (fs.existsSync(pngPath)) {
+        renderedMap.set(actualPage, pngPath);
+      }
+    }
   } catch (err) {
-    console.warn(`[PO Local OCR] Ghostscript page ${pageNumber} warn:`, err);
-    return false;
+    console.warn(`[PO Local OCR] Ghostscript batch pages ${firstPage}-${lastPage} warn:`, err);
   }
+  return renderedMap;
+}
+
+async function runOcrBatchOnPages(
+  tmpPdf: string,
+  tmpDir: string,
+  targetPages: number[],
+  scheduler: TesseractScheduler,
+  pages: PageExtractedText[],
+  waveTag: string
+): Promise<void> {
+  if (targetPages.length === 0) return;
+
+  const ranges = groupContiguousPages(targetPages);
+  const renderedPages = new Map<number, string>();
+
+  // Render contiguous page blocks in a single Ghostscript call each
+  await Promise.all(
+    ranges.map(async (r, rIdx) => {
+      const blockMap = await renderContiguousRangeWithGhostscript(
+        tmpPdf,
+        r.start,
+        r.end,
+        tmpDir,
+        `${waveTag}_r${rIdx}`
+      );
+      for (const [pg, pPath] of blockMap.entries()) {
+        renderedPages.set(pg, pPath);
+      }
+    })
+  );
+
+  // Run Tesseract OCR across all rendered pages in parallel via warm scheduler
+  await Promise.all(
+    targetPages.map(async (pageNo) => {
+      const pngPath = renderedPages.get(pageNo);
+      if (!pngPath) return;
+
+      try {
+        const pngBuffer = await fs.promises.readFile(pngPath);
+        const res = await scheduler.addJob('recognize', pngBuffer);
+        const ocrText = String(res?.data?.text || '').trim();
+        const ocrLines = ocrText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+        const idx = pages.findIndex((x) => x.pageNumber === pageNo);
+        if (idx >= 0 && ocrLines.length > 0) {
+          pages[idx] = {
+            pageNumber: pageNo,
+            lines: ocrLines,
+            rawText: ocrLines.join('\n'),
+            source: 'OCR',
+          };
+        }
+      } catch (ocrErr) {
+        console.warn(`[PO Local OCR] Tesseract page ${pageNo} warn:`, ocrErr);
+      }
+    })
+  );
+}
+
+function shouldSkipRemainingOcrWave(pages: PageExtractedText[], processedUpToPage: number): boolean {
+  const checkedPages = pages.filter((p) => p.pageNumber <= processedUpToPage && p.rawText.trim().length > 0);
+  if (checkedPages.length === 0) return false;
+
+  const poPages = checkedPages.filter((p) => classifyPage(p.rawText).isPo);
+  if (poPages.length === 0) return false;
+
+  const poText = poPages.map((p) => p.rawText).join('\n');
+  const hasTotals = /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL)\b/i.test(
+    poText
+  );
+  const hasPoNum = /\b(PO[\-_\/]?\d{3,10}|PURCHASE\s+ORDER|ORDEM\s+DE\s+COMPRA)\b/i.test(poText);
+  const poLines = poPages.flatMap((p) => p.lines);
+  const items = parsePoItemsFromLines(poLines, {
+    project: '',
+    assetNo: '',
+    equipment: '',
+    deliveryDate: '',
+  });
+
+  // If we already captured PO number, line items, and totals within the first wave,
+  // trailing pages (typically Terms & Conditions / certificates) do not need heavy OCR.
+  return hasPoNum && items.length > 0 && hasTotals;
 }
 
 async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[]> {
@@ -137,96 +322,87 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
   const pdf = await loadingTask.promise;
   const totalPages = Math.min(pdf.numPages || 1, MAX_PAGES_TO_PROCESS);
 
-  const pages: PageExtractedText[] = [];
+  const pages: PageExtractedText[] = new Array(totalPages);
   const ocrNeededPages: number[] = [];
 
-  for (let p = 1; p <= totalPages; p++) {
-    const page = await pdf.getPage(p);
-    const content = await page.getTextContent();
-    const tokens: PositionedTextToken[] = (content.items || [])
-      .filter((it: any) => typeof it?.str === 'string' && it.str.trim() !== '')
-      .map((it: any) => ({
-        str: it.str,
-        x: Array.isArray(it.transform) ? Number(it.transform[4]) || 0 : 0,
-        y: Array.isArray(it.transform) ? Number(it.transform[5]) || 0 : 0,
-        width: Number(it.width) || 0,
-      }));
+  for (let start = 1; start <= totalPages; start += PDFJS_PAGE_BATCH_SIZE) {
+    const end = Math.min(totalPages, start + PDFJS_PAGE_BATCH_SIZE - 1);
+    await Promise.all(
+      Array.from({ length: end - start + 1 }, async (_, offset) => {
+        const p = start + offset;
+        const page = await pdf.getPage(p);
+        try {
+          const content = await page.getTextContent();
+          const tokens: PositionedTextToken[] = (content.items || [])
+            .filter((it: any) => typeof it?.str === 'string' && it.str.trim() !== '')
+            .map((it: any) => ({
+              str: it.str,
+              x: Array.isArray(it.transform) ? Number(it.transform[4]) || 0 : 0,
+              y: Array.isArray(it.transform) ? Number(it.transform[5]) || 0 : 0,
+              width: Number(it.width) || 0,
+            }));
 
-    const lines = reconstructLinesFromTokens(tokens);
-    const rawText = lines.join('\n');
-    const alphaCount = (rawText.match(/[A-Za-z0-9]/g) || []).length;
+          const lines = reconstructLinesFromTokens(tokens);
+          const rawText = lines.join('\n');
+          const alphaCount = (rawText.match(/[A-Za-z0-9]/g) || []).length;
 
-    pages.push({
-      pageNumber: p,
-      lines,
-      rawText,
-      source: 'TEXT',
-    });
+          pages[p - 1] = {
+            pageNumber: p,
+            lines,
+            rawText,
+            source: 'TEXT',
+          };
 
-    if (alphaCount < 30) {
-      ocrNeededPages.push(p);
-    }
+          if (alphaCount < 30) {
+            ocrNeededPages.push(p);
+          }
+        } finally {
+          try {
+            page.cleanup();
+          } catch {}
+        }
+      })
+    );
   }
 
-  // Local OCR fallback for scanned / image pages (Ghostscript + Sharp + Tesseract.js — zero API keys)
+  try {
+    await pdf.cleanup();
+  } catch {}
+
+  ocrNeededPages.sort((a, b) => a - b);
+
+  // Local OCR fallback for scanned / image pages (Single-pass Ghostscript pnggray + Warm Parallel Tesseract Pool)
   if (ocrNeededPages.length > 0) {
+    const cappedOcrPages = ocrNeededPages.slice(0, MAX_OCR_PAGES);
+    const wave1Pages = cappedOcrPages.slice(0, OCR_WAVE_1_LIMIT);
+    const wave2Pages = cappedOcrPages.slice(OCR_WAVE_1_LIMIT);
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'renco_po_ocr_'));
     const tmpPdf = path.join(tmpDir, 'input.pdf');
-    let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
     try {
-      fs.writeFileSync(tmpPdf, pdfBuffer);
-      worker = await createWorker(['eng', 'por'], 1, {
-        cachePath: os.tmpdir(),
-      });
+      const [, scheduler] = await Promise.all([
+        fs.promises.writeFile(tmpPdf, pdfBuffer),
+        getWarmOcrScheduler(),
+      ]);
 
-      for (const pageNo of ocrNeededPages) {
-        const pngPath = path.join(tmpDir, `page_${pageNo}.png`);
-        const ok = await renderPageRangeWithGhostscript(tmpPdf, pageNo, pngPath);
-        if (!ok) continue;
+      await runOcrBatchOnPages(tmpPdf, tmpDir, wave1Pages, scheduler, pages, 'w1');
 
-        try {
-          const preprocessed = await sharp(pngPath)
-            .flatten({ background: '#ffffff' })
-            .grayscale()
-            .normalise()
-            .png()
-            .toBuffer();
-
-          const res = await worker.recognize(preprocessed);
-          const ocrText = String(res?.data?.text || '').trim();
-          const ocrLines = ocrText
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean);
-
-          const idx = pages.findIndex((x) => x.pageNumber === pageNo);
-          if (idx >= 0 && ocrLines.length > 0) {
-            pages[idx] = {
-              pageNumber: pageNo,
-              lines: ocrLines,
-              rawText: ocrLines.join('\n'),
-              source: 'OCR',
-            };
-          }
-        } catch (ocrErr) {
-          console.warn(`[PO Local OCR] Tesseract page ${pageNo} warn:`, ocrErr);
+      if (wave2Pages.length > 0) {
+        const lastWave1Page = wave1Pages[wave1Pages.length - 1] || 0;
+        if (!shouldSkipRemainingOcrWave(pages, lastWave1Page)) {
+          await runOcrBatchOnPages(tmpPdf, tmpDir, wave2Pages, scheduler, pages, 'w2');
         }
       }
     } catch (err) {
       console.warn('[PO Local OCR] Fallback warning:', err);
     } finally {
-      if (worker) {
-        try {
-          await worker.terminate();
-        } catch {}
-      }
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {}
     }
   }
 
-  return pages;
+  return pages.filter(Boolean);
 }
 
 function classifyPage(text: string): { isPo: boolean; isQuotation: boolean; isRda: boolean } {

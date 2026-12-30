@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import ExcelJS from 'exceljs';
+import express from 'express';
 import type { Express, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -55,8 +56,16 @@ function normalizeWarehouse(val: unknown): 'PEMBA' | 'AFUNGI' | 'MAPUTO' {
   return 'PEMBA';
 }
 
+let cachedCandidatesKey = '';
+let cachedCandidatesList: PoRdaCandidateSnapshot[] = [];
+
 function collectAllRdaCandidates(masterDb: any): PoRdaCandidateSnapshot[] {
   const rawList: any[] = Array.isArray(masterDb?.rda) ? masterDb.rda : [];
+  const cacheKey = `${masterDb?.contentHash || ''}:${masterDb?.lastSavedAt || ''}:${rawList.length}`;
+  if (cacheKey && cachedCandidatesKey === cacheKey && cachedCandidatesList.length > 0) {
+    return cachedCandidatesList;
+  }
+
   const snapshots: PoRdaCandidateSnapshot[] = [];
   const seenKeys = new Set<string>();
 
@@ -69,6 +78,9 @@ function collectAllRdaCandidates(masterDb: any): PoRdaCandidateSnapshot[] {
     seenKeys.add(snap.recordKey);
     snapshots.push(snap);
   }
+
+  cachedCandidatesKey = cacheKey;
+  cachedCandidatesList = snapshots;
   return snapshots;
 }
 
@@ -159,54 +171,74 @@ export function registerPoRoutes(app: Express, deps: PoRoutesDeps): void {
     return r === 'ADMIN' || r === 'MANAGER' || r === 'OPERADOR' || r === 'STOREKEEPER';
   };
 
-  // 1. Extract PO PDF locally on server (text + Ghostscript/Tesseract OCR, zero API keys) & match RDAs
-  app.post('/api/po/extract', async (req: Request, res: Response) => {
-    try {
-      const requester = requireAuthenticated(req, res);
-      if (!requester) return;
+  // 1. Extract PO PDF locally on server (supports fast binary application/pdf AND JSON pdfBase64)
+  app.post(
+    '/api/po/extract',
+    express.raw({ type: 'application/pdf', limit: '50mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const requester = requireAuthenticated(req, res);
+        if (!requester) return;
 
-      const { pdfBase64, fileName, warehouseContext } = req.body || {};
-      if (typeof pdfBase64 !== 'string' || !pdfBase64.trim()) {
-        res.status(400).json({ success: false, error: 'Ficheiro PDF em falta.' });
-        return;
-      }
+        let pdfBuffer: Buffer;
+        let rawFileName = 'po.pdf';
+        let warehouseContext: unknown = req.headers['x-warehouse-context'] || req.query.warehouseContext;
 
-      const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
-      const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+        if (Buffer.isBuffer(req.body)) {
+          pdfBuffer = req.body;
+          const headerName = String(req.headers['x-file-name'] || '').trim();
+          if (headerName) {
+            try {
+              rawFileName = decodeURIComponent(headerName);
+            } catch {
+              rawFileName = headerName;
+            }
+          }
+        } else {
+          const { pdfBase64, fileName, warehouseContext: bodyWh } = req.body || {};
+          if (typeof pdfBase64 !== 'string' || !pdfBase64.trim()) {
+            res.status(400).json({ success: false, error: 'Ficheiro PDF em falta.' });
+            return;
+          }
+          const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+          pdfBuffer = Buffer.from(cleanBase64, 'base64');
+          if (fileName) rawFileName = String(fileName);
+          if (bodyWh !== undefined) warehouseContext = bodyWh;
+        }
 
-      if (pdfBuffer.length < 16 || pdfBuffer.length > MAX_PDF_BYTES) {
-        res.status(400).json({
-          success: false,
-          error: 'Tamanho do PDF inválido (máximo permitido: 50 MB).',
+        if (pdfBuffer.length < 16 || pdfBuffer.length > MAX_PDF_BYTES) {
+          res.status(400).json({
+            success: false,
+            error: 'Tamanho do PDF inválido (máximo permitido: 50 MB).',
+          });
+          return;
+        }
+
+        // Validate PDF magic header (%PDF-)
+        const magic = pdfBuffer.subarray(0, 5).toString('ascii');
+        if (magic !== '%PDF-') {
+          res.status(400).json({
+            success: false,
+            error: 'O ficheiro enviado não é um documento PDF válido.',
+          });
+          return;
+        }
+
+        const safeFileName = path.basename(rawFileName || 'po.pdf').slice(0, 180) || 'po.pdf';
+
+        const extracted = await extractPoFromPdfLocally({
+          pdfBuffer,
+          fileName: safeFileName,
         });
-        return;
-      }
 
-      // Validate PDF magic header (%PDF-)
-      const magic = pdfBuffer.subarray(0, 5).toString('ascii');
-      if (magic !== '%PDF-') {
-        res.status(400).json({
-          success: false,
-          error: 'O ficheiro enviado não é um documento PDF válido.',
-        });
-        return;
-      }
+        // Match extracted items against all existing RDAs (cached by master contentHash)
+        const master = deps.getCachedOrFreshMasterData();
+        const allCandidates = collectAllRdaCandidates(master?.parsed);
 
-      const safeFileName = path.basename(String(fileName || 'po.pdf')).slice(0, 180) || 'po.pdf';
-
-      const extracted = await extractPoFromPdfLocally({
-        pdfBuffer,
-        fileName: safeFileName,
-      });
-
-      // Match extracted items against all existing RDAs (optional for Excel export, helpful for RDA confirmation)
-      const master = deps.getCachedOrFreshMasterData();
-      const allCandidates = collectAllRdaCandidates(master?.parsed);
-
-      const prefWh =
-        warehouseContext === 'PEMBA' || warehouseContext === 'AFUNGI' || warehouseContext === 'MAPUTO'
-          ? warehouseContext
-          : 'ALL';
+        const prefWh =
+          warehouseContext === 'PEMBA' || warehouseContext === 'AFUNGI' || warehouseContext === 'MAPUTO'
+            ? warehouseContext
+            : 'ALL';
 
       const matchedLines = matchPoItemsToRdas({
         header: extracted.header,

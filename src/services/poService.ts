@@ -22,19 +22,6 @@ function buildAuthHeaders(includeJsonContentType = true): Record<string, string>
   return headers;
 }
 
-async function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Falha ao ler o ficheiro PDF selecionado.'));
-    reader.readAsDataURL(file);
-  });
-}
-
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   const text = await res.text();
   let parsed: any = null;
@@ -52,14 +39,13 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
 
 export const poService = {
   async extractPoPdf(file: File): Promise<PoExtractResponse> {
-    const pdfBase64 = await readFileAsBase64(file);
+    const headers = buildAuthHeaders(false);
+    headers['Content-Type'] = 'application/pdf';
+    headers['x-file-name'] = encodeURIComponent(file.name || 'po.pdf');
     const res = await fetch('/api/po/extract', {
       method: 'POST',
-      headers: buildAuthHeaders(true),
-      body: JSON.stringify({
-        fileName: file.name,
-        pdfBase64,
-      }),
+      headers,
+      body: file,
     });
     return parseJsonResponse<PoExtractResponse>(res);
   },
