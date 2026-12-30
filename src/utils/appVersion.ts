@@ -275,6 +275,13 @@ function postMessageWithTimeout(
   });
 }
 
+function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), timeoutMs)),
+  ]);
+}
+
 /**
  * Atualiza a app para a nova versão de forma determinística:
  * 1) pede SKIP_WAITING ao SW em espera
@@ -306,51 +313,49 @@ export async function applyAppUpdateAndReload(
     (window as any).__rencoSwReloadStarted = true;
   } catch {}
 
-  try {
-    if ('serviceWorker' in navigator) {
-      const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
-      const mainReg =
-        (window as any).__RENCO_SW_REG__ ||
-        (await navigator.serviceWorker.getRegistration('/'));
+  const cleanupTask = async () => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await withHardTimeout(navigator.serviceWorker.getRegistrations(), 700, []);
+        const mainReg =
+          (window as any).__RENCO_SW_REG__ ||
+          (await withHardTimeout(navigator.serviceWorker.getRegistration('/'), 700, undefined));
 
-      const allRegs = mainReg && !regs.includes(mainReg) ? [...regs, mainReg] : regs;
+        const allRegs = mainReg && !regs.includes(mainReg) ? [...regs, mainReg] : regs;
 
-      for (const reg of allRegs) {
-        if (!reg) continue;
-        if (reg.waiting) {
-          await postMessageWithTimeout(reg.waiting, { type: 'SKIP_WAITING' }, 600);
-          await postMessageWithTimeout(reg.waiting, { type: 'CLEAR_CACHES' }, 600);
-        }
-        if (reg.active) {
-          await postMessageWithTimeout(reg.active, { type: 'CLEAR_CACHES' }, 600);
-        }
-        if (options?.unregisterSw) {
-          try {
-            await reg.unregister();
-          } catch {}
-        } else {
-          try {
-            await Promise.race([
-              reg.update(),
-              new Promise((r) => setTimeout(r, 1200)),
-            ]);
-          } catch {}
+        for (const reg of allRegs) {
+          if (!reg) continue;
+          if (reg.waiting) {
+            await postMessageWithTimeout(reg.waiting, { type: 'SKIP_WAITING' }, 450);
+            await postMessageWithTimeout(reg.waiting, { type: 'CLEAR_CACHES' }, 450);
+          }
+          if (reg.active) {
+            await postMessageWithTimeout(reg.active, { type: 'CLEAR_CACHES' }, 450);
+          }
+          if (options?.unregisterSw) {
+            await withHardTimeout(reg.unregister().catch(() => false), 600, false);
+          } else {
+            await withHardTimeout(reg.update().catch(() => undefined), 700, undefined);
+          }
         }
       }
+    } catch (err) {
+      console.warn('[VERSION] Aviso durante atualização do SW:', err);
     }
-  } catch (err) {
-    console.warn('[VERSION] Aviso durante atualização do SW:', err);
-  }
 
-  // Apagar todas as caches no Cache Storage diretamente do contexto da página
-  try {
-    if ('caches' in window) {
-      const names = await caches.keys();
-      await Promise.all(names.map((name) => caches.delete(name)));
+    // Apagar todas as caches no Cache Storage diretamente do contexto da página
+    try {
+      if ('caches' in window) {
+        const names = await withHardTimeout(caches.keys(), 600, []);
+        await withHardTimeout(Promise.all(names.map((name) => caches.delete(name).catch(() => false))), 700, []);
+      }
+    } catch (err) {
+      console.warn('[VERSION] Erro ao limpar Cache Storage:', err);
     }
-  } catch (err) {
-    console.warn('[VERSION] Erro ao limpar Cache Storage:', err);
-  }
+  };
+
+  // Limite máximo absoluto de 1.8s antes de recarregar para nunca travar a interface
+  await withHardTimeout(cleanupTask(), 1800, undefined);
 
   const nextUrl = `${window.location.pathname}?v=${encodeURIComponent(cleanTarget)}`;
   window.location.replace(nextUrl);

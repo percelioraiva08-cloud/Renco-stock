@@ -175,7 +175,9 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
     let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
     try {
       fs.writeFileSync(tmpPdf, pdfBuffer);
-      worker = await createWorker(['eng', 'por']);
+      worker = await createWorker(['eng', 'por'], 1, {
+        cachePath: os.tmpdir(),
+      });
 
       for (const pageNo of ocrNeededPages) {
         const pngPath = path.join(tmpDir, `page_${pageNo}.png`);

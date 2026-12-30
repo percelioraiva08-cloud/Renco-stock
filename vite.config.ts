@@ -3,7 +3,6 @@ import react from '@vitejs/plugin-react';
 import { execSync } from 'child_process';
 import path from 'path';
 import { defineConfig } from 'vite';
-import { VitePWA } from 'vite-plugin-pwa';
 
 function resolveBuildInfo(command: 'build' | 'serve'): { version: string; builtAt: string } {
   const builtAt =
@@ -70,60 +69,16 @@ export default defineConfig(({ command }) => {
                 2
               ),
             });
+            // Lightweight self-destroying /sw.js fallback (without Workbox/Terser workers that can stall builds)
+            this.emitFile({
+              type: 'asset',
+              fileName: 'sw.js',
+              source:
+                'self.addEventListener("install",function(){self.skipWaiting()});self.addEventListener("activate",function(e){e.waitUntil(self.registration.unregister().then(function(){return self.clients.matchAll()}).then(function(cs){cs.forEach(function(c){c.navigate(c.url)})}))});',
+            });
           }
         },
       },
-      VitePWA({
-        registerType: 'autoUpdate',
-        injectRegister: null,
-        selfDestroying: true,
-        includeAssets: [
-          'favicon.ico',
-          'favicon-32x32.png',
-          'app-apple-touch-icon.png',
-          'app-icon-192.png',
-          'app-icon-512.png',
-          'app-icon-maskable-512.png',
-        ],
-        manifest: {
-          id: '/',
-          name: 'RENCO MOÇAMBIQUE - Gestão de Stock',
-          short_name: 'RENCO Stock',
-          description:
-            'Sistema PWA de Gestão de Stock e Logística para a RENCO Moçambique | Armazéns Pemba, Afungi e Maputo com sincronização Google Sheets.',
-          theme_color: '#0b0b10',
-          background_color: '#0b0b10',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/app-icon-192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/app-icon-512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/app-icon-maskable-512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
-        devOptions: {
-          enabled: false,
-        },
-        workbox: {
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-        },
-      }),
     ],
     resolve: {
       alias: {
@@ -151,6 +106,7 @@ export default defineConfig(({ command }) => {
       outDir: 'dist',
       emptyOutDir: true,
       sourcemap: false,
+      reportCompressedSize: false,
       chunkSizeWarningLimit: 2500,
       rollupOptions: {
         output: {

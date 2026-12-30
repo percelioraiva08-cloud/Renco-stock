@@ -748,6 +748,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
 
       const targetVer = explicitTargetVersion || serverAppVersionRef.current || '';
       setIsUpdatingApp(true);
+      setTimeout(() => setIsUpdatingApp(false), 4000);
       void applyAppUpdateAndReload(targetVer, reason, { unregisterSw: true });
     },
     []
@@ -756,6 +757,7 @@ function MainWarehouseApp({ onOpenRdaTrackingPortal }: { onOpenRdaTrackingPortal
   // Botão manual sempre acessível para limpar cache/Service Worker e forçar atualização da app
   const handleManualForceAppUpdate = useCallback(() => {
     setIsUpdatingApp(true);
+    setTimeout(() => setIsUpdatingApp(false), 4000);
     const targetVer =
       serverAppVersionRef.current || `sw-refresh-${Date.now().toString(36)}`;
     void applyAppUpdateAndReload(
