@@ -27,9 +27,9 @@ try {
   sharp.concurrency(1);
 } catch {}
 
-const MAX_PAGES_TO_PROCESS = 30;
-const MAX_OCR_PAGES = 16;
-const OCR_WALL_BUDGET_MS = 95_000;
+const MAX_PAGES_TO_PROCESS = 35;
+const MAX_OCR_PAGES = 24;
+const OCR_WALL_BUDGET_MS = 65_000;
 const PDFJS_PAGE_BATCH_SIZE = 6;
 const OCR_IDLE_TERMINATE_MS = 5 * 60 * 1000;
 const TESSDATA_CACHE_DIR = path.join(process.cwd(), 'data', 'tessdata');
@@ -40,13 +40,48 @@ let ocrIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let activeOcrJobs = 0;
 let ocrQueueTail: Promise<void> = Promise.resolve();
 
-async function withOcrLock<T>(fn: () => Promise<T>): Promise<T> {
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('Tempo limite excedido ao processar o PDF da PO.');
+  }
+}
+
+async function withOcrLock<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  checkAborted(signal);
   const prev = ocrQueueTail;
   let release!: () => void;
   ocrQueueTail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await prev;
+
+  if (signal) {
+    await Promise.race([
+      prev,
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(new Error('Tempo limite excedido ao processar o PDF da PO.'));
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => reject(new Error('Tempo limite excedido ao processar o PDF da PO.')),
+          { once: true }
+        );
+      }),
+    ]).catch((err) => {
+      // Wait for previous job to release before releasing our queue node so queue ordering stays intact
+      prev.finally(() => release());
+      throw err;
+    });
+  } else {
+    await prev;
+  }
+
+  if (signal?.aborted) {
+    release();
+    throw new Error('Tempo limite excedido ao processar o PDF da PO.');
+  }
+
   activeOcrJobs += 1;
   try {
     return await fn();
@@ -352,9 +387,12 @@ async function renderContiguousRangeWithGhostscript(
   firstPage: number,
   lastPage: number,
   tmpDir: string,
-  batchTag: string
+  batchTag: string,
+  dpi = 165,
+  signal?: AbortSignal
 ): Promise<Map<number, string>> {
   const renderedMap = new Map<number, string>();
+  if (signal?.aborted) return renderedMap;
   const outPattern = path.join(tmpDir, `${batchTag}_%04d.png`);
   try {
     const cpuThreads = Math.min(4, Math.max(1, os.cpus()?.length || 2));
@@ -365,7 +403,7 @@ async function renderContiguousRangeWithGhostscript(
         '-dBATCH',
         '-q',
         '-sDEVICE=pnggray',
-        '-r165',
+        `-r${dpi}`,
         `-dNumRenderingThreads=${cpuThreads}`,
         '-dGraphicsAlphaBits=1',
         '-dTextAlphaBits=1',
@@ -374,7 +412,7 @@ async function renderContiguousRangeWithGhostscript(
         `-sOutputFile=${outPattern}`,
         pdfPath,
       ],
-      { timeout: 35000 }
+      { timeout: 25000, signal }
     );
 
     const count = lastPage - firstPage + 1;
@@ -385,10 +423,55 @@ async function renderContiguousRangeWithGhostscript(
         renderedMap.set(actualPage, pngPath);
       }
     }
-  } catch (err) {
-    console.warn(`[PO Local OCR] Ghostscript batch pages ${firstPage}-${lastPage} warn:`, err);
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.warn(`[PO Local OCR] Ghostscript batch pages ${firstPage}-${lastPage} warn:`, err?.message || err);
+    }
   }
   return renderedMap;
+}
+
+function scoreLocatorStrip(text: string): number {
+  const u = String(text || '').toUpperCase();
+  if (!u.trim()) return -5;
+  let score = 0;
+
+  if (/\bTOTAL\s+P\.?\s*[O0]\.?\s*(?:AMOUNT|AMQUNT|VALUE)\b/.test(u)) score += 10;
+  if (/\bRDA[\s_]*(?:PB|AF|MP)\d{2,6}\b/.test(u)) score += 9;
+  if (/\bPURCHASE\s+SC[OA]PE\s*:/.test(u) || /\bCATEGORY\s*:\s*SPARE[_\s]?PARTS\b/.test(u)) score += 9;
+  if (/\bPICK[\s-]*UP\b[\s\S]{0,30}\bPURCHASE\b/.test(u)) score += 6;
+  if (/\b(?:SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+COM\s+IVA|GRAND\s+TOTAL|TOTAL\s+GERAL)\b/.test(u)) score += 6;
+  if (/\bDISC\.?\s*PRICE\b/.test(u) || /\bTAG\s*\/?\s*[I1L|]D\b/.test(u)) score += 4;
+  if (/\b[I1L]0\d{5,7}\s*[-–]\s*\d{2,4}[A-Z0-9]*\b/.test(u)) score += 4;
+
+  // Strongly penalize legal Terms & Conditions prose and supplier quotations
+  const legalHits = (
+    u.match(
+      /\b(SHALL\s+(?:NOT|BE)|CONDITIONS\s+PROPOSED|DELIVERY\s+DATE\s+OF\s+THE\s+SCOPE|ASSIGNMENT|FORCE\s+MAJEURE|INDEMNITY|ARBITRATION|JURISDICTION|CONFIDENTIALITY|UNLESS\s+EXPRESSLY\s+ACCEPTED|TERMINATION|GENERAL\s+CONDITIONS|CONDI[ÇC][ÕO]ES\s+GERAIS|ARTIGO\s+\d+|ARTICLE\s+\d+)\b/g
+    ) || []
+  ).length;
+  if (legalHits >= 1 && score < 8) score -= legalHits * 6;
+
+  if (/\b(COTA[ÇC][ÃA]O|QUOTATION|PROFORMA|V[ÁA]LID[AO]\s+POR|PRE[ÇC]O\s+UNIT|QUANTIDADE)\b/.test(u) && score < 8) {
+    score -= 8;
+  }
+
+  return score;
+}
+
+function buildInterleavedPageOrder(pages: number[]): number[] {
+  const ordered: number[] = [];
+  let left = 0;
+  let right = pages.length - 1;
+  while (left <= right) {
+    ordered.push(pages[left]);
+    if (left !== right) {
+      ordered.push(pages[right]);
+    }
+    left += 1;
+    right -= 1;
+  }
+  return ordered;
 }
 
 async function preprocessImageForOcr(pngPath: string, highRes = false): Promise<{ buffer: Buffer; width: number }> {
@@ -529,7 +612,8 @@ function hasCompleteRencotekPoCaptured(pages: PageExtractedText[], pendingPages:
   return firstSig.hasPoHeaderBlock || hasTotals;
 }
 
-async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[]> {
+async function extractTextPerPage(pdfBuffer: Buffer, signal?: AbortSignal): Promise<PageExtractedText[]> {
+  checkAborted(signal);
   const stdFontsDir = path.join(process.cwd(), 'node_modules/pdfjs-dist/standard_fonts/');
   const standardFontDataUrl = fs.existsSync(stdFontsDir)
     ? pathToFileURL(stdFontsDir).href
@@ -552,6 +636,7 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
     pages = new Array(totalPages);
 
     for (let start = 1; start <= totalPages; start += PDFJS_PAGE_BATCH_SIZE) {
+      checkAborted(signal);
       const end = Math.min(totalPages, start + PDFJS_PAGE_BATCH_SIZE - 1);
       await Promise.all(
         Array.from({ length: end - start + 1 }, async (_, offset) => {
@@ -620,7 +705,6 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
         wave1Pages = [...cappedOcrPages];
         remainingPages = [];
       } else {
-        // Probe [first, last] first; if > 4 pages, RENCOTEK POs often sit at N-2 (before Quotation + RDA) or last
         const probeSet = new Set<number>([
           cappedOcrPages[0],
           cappedOcrPages[cappedOcrPages.length - 1],
@@ -631,80 +715,172 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
 
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'renco_po_ocr_'));
       const tmpPdf = path.join(tmpDir, 'input.pdf');
+      const renderedHiResPages = new Map<number, string>();
+
+      const ensureHiResRendered = async (targetPages: number[]) => {
+        const missing = targetPages.filter((p) => !renderedHiResPages.has(p));
+        if (missing.length === 0 || signal?.aborted) return;
+        const ranges = groupContiguousPages(missing);
+        await Promise.all(
+          ranges.map(async (r, rIdx) => {
+            const blockMap = await renderContiguousRangeWithGhostscript(
+              tmpPdf,
+              r.start,
+              r.end,
+              tmpDir,
+              `hi_${Date.now()}_${rIdx}`,
+              165,
+              signal
+            );
+            for (const [pg, pPath] of blockMap.entries()) {
+              renderedHiResPages.set(pg, pPath);
+            }
+          })
+        );
+      };
+
       try {
         const schedulerPromise = getWarmOcrScheduler();
         await fs.promises.writeFile(tmpPdf, pdfBuffer);
 
-        // Render all OCR-needed pages in ONE fast Ghostscript call (~0.4-0.8s total) instead of 3+ subprocess spawns
-        const ranges = groupContiguousPages(cappedOcrPages);
-        const renderedPages = new Map<number, string>();
-
         const [, scheduler] = await Promise.all([
-          Promise.all(
-            ranges.map(async (r, rIdx) => {
-              const blockMap = await renderContiguousRangeWithGhostscript(
-                tmpPdf,
-                r.start,
-                r.end,
-                tmpDir,
-                `all_r${rIdx}`
-              );
-              for (const [pg, pPath] of blockMap.entries()) {
-                renderedPages.set(pg, pPath);
-              }
-            })
-          ),
+          ensureHiResRendered(wave1Pages),
           schedulerPromise,
         ]);
 
-        await runOcrBatchOnPages(wave1Pages, renderedPages, scheduler, pages);
+        if (!signal?.aborted) {
+          await runOcrBatchOnPages(wave1Pages, renderedHiResPages, scheduler, pages, false);
+        }
 
-        while (
+        // If Wave 1 already found a complete PO, skip everything else
+        if (
           remainingPages.length > 0 &&
           !hasCompleteRencotekPoCaptured(pages, remainingPages) &&
+          !signal?.aborted &&
           Date.now() - ocrStartedAt < OCR_WALL_BUDGET_MS
         ) {
-          const poPageNums = pages
-            .filter((p) => p && scoreRencotekPoPage(p.rawText).isRencotekPo)
-            .map((p) => p.pageNumber);
+          if (remainingPages.length <= 2) {
+            await ensureHiResRendered(remainingPages);
+            await runOcrBatchOnPages(remainingPages, renderedHiResPages, scheduler, pages, false);
+          } else {
+            // Fast -r100 lower-table strip locator (y=42%..92%) scans 4 pages/batch in ~2.5s instead of 15s full-page OCR
+            const lowResPages = new Map<number, string>();
+            const remRanges = groupContiguousPages(remainingPages);
+            await Promise.all(
+              remRanges.map(async (r, rIdx) => {
+                const blockMap = await renderContiguousRangeWithGhostscript(
+                  tmpPdf,
+                  r.start,
+                  r.end,
+                  tmpDir,
+                  `loc_r${rIdx}`,
+                  100,
+                  signal
+                );
+                for (const [pg, pPath] of blockMap.entries()) {
+                  lowResPages.set(pg, pPath);
+                }
+              })
+            );
 
-          // Check if any scanned page revealed "PAG. k / m" so we can jump straight to page m!
-          const hintedTargetPages: number[] = [];
-          for (const p of pages) {
-            if (!p || !p.rawText) continue;
-            const sig = scoreRencotekPoPage(p.rawText);
-            if (sig.pageFrac && sig.pageFrac.total > sig.pageFrac.current) {
-              const predictedEndPage = p.pageNumber + (sig.pageFrac.total - sig.pageFrac.current);
-              if (remainingPages.includes(predictedEndPage)) {
-                hintedTargetPages.push(predictedEndPage);
+            // Also check if Wave 1 hinted a specific page via "PAG. k / m"
+            const hintedPages: number[] = [];
+            for (const p of pages) {
+              if (!p || !p.rawText) continue;
+              const sig = scoreRencotekPoPage(p.rawText);
+              if (sig.pageFrac && sig.pageFrac.total > sig.pageFrac.current) {
+                const pred = p.pageNumber + (sig.pageFrac.total - sig.pageFrac.current);
+                if (remainingPages.includes(pred)) hintedPages.push(pred);
+              }
+            }
+
+            const interleaved = buildInterleavedPageOrder(remainingPages);
+            const scanOrder = [...new Set([...hintedPages, ...interleaved])];
+            const stripScores = new Map<number, number>();
+            const hitPages: number[] = [];
+
+            for (let i = 0; i < scanOrder.length; i += 4) {
+              if (signal?.aborted || Date.now() - ocrStartedAt >= OCR_WALL_BUDGET_MS - 12000) break;
+              const batch = scanOrder.slice(i, i + 4);
+              await Promise.all(
+                batch.map(async (pageNo) => {
+                  const lowPath = lowResPages.get(pageNo);
+                  if (!lowPath) return;
+                  try {
+                    const meta = await sharp(lowPath).metadata();
+                    const w = meta.width || 0;
+                    const h = meta.height || 0;
+                    if (w < 60 || h < 100) return;
+                    const top = Math.round(h * 0.42);
+                    const height = Math.max(40, Math.round(h * 0.50));
+                    const stripBuf = await sharp(lowPath)
+                      .extract({ left: 0, top, width: w, height: Math.min(height, h - top) })
+                      .normalize()
+                      .png()
+                      .toBuffer();
+                    const res = await scheduler.addJob('recognize', stripBuf);
+                    const txt = String(res?.data?.text || '');
+                    const sc = scoreLocatorStrip(txt);
+                    stripScores.set(pageNo, sc);
+                    if (sc >= 6) {
+                      hitPages.push(pageNo);
+                    }
+                  } catch {}
+                })
+              );
+
+              if (hitPages.length > 0) {
+                break;
+              }
+            }
+
+            // Pick winning candidate page(s) to run full -r165 OCR on (strictly 1-3 pages)
+            let targets: number[] = [];
+            if (hitPages.length > 0) {
+              hitPages.sort((a, b) => a - b);
+              targets = [...hitPages.slice(0, 2)];
+            } else {
+              targets = [...stripScores.entries()]
+                .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+                .slice(0, 2)
+                .map(([pg]) => pg)
+                .sort((a, b) => a - b);
+            }
+
+            if (targets.length > 0 && !signal?.aborted && Date.now() - ocrStartedAt < OCR_WALL_BUDGET_MS) {
+              await ensureHiResRendered(targets);
+              await runOcrBatchOnPages(targets, renderedHiResPages, scheduler, pages, false);
+
+              // If totals aren't reconciled yet and previous adjacent page wasn't scanned, inspect just 1 adjacent page
+              const remAfter = remainingPages.filter((p) => !targets.includes(p));
+              if (
+                remAfter.length > 0 &&
+                !hasCompleteRencotekPoCaptured(pages, remAfter) &&
+                !signal?.aborted &&
+                Date.now() - ocrStartedAt < OCR_WALL_BUDGET_MS
+              ) {
+                const firstHit = targets[0];
+                const adj: number[] = [];
+                if (firstHit > 1 && remAfter.includes(firstHit - 1)) adj.push(firstHit - 1);
+                if (adj.length > 0) {
+                  await ensureHiResRendered(adj);
+                  await runOcrBatchOnPages(adj, renderedHiResPages, scheduler, pages, false);
+                }
               }
             }
           }
-
-          let nextBatch: number[];
-          if (poPageNums.length > 0) {
-            const sortedByProximity = [...remainingPages].sort((a, b) => {
-              const distA = Math.min(...poPageNums.map((pn) => Math.abs(pn - a)));
-              const distB = Math.min(...poPageNums.map((pn) => Math.abs(pn - b)));
-              return distA - distB || b - a;
-            });
-            nextBatch = sortedByProximity.slice(0, 2).sort((a, b) => a - b);
-          } else if (hintedTargetPages.length > 0) {
-            nextBatch = [...new Set(hintedTargetPages)].slice(0, 2).sort((a, b) => a - b);
-          } else {
-            nextBatch = remainingPages.slice(-2);
-          }
-
-          const picked = new Set(nextBatch);
-          remainingPages = remainingPages.filter((p) => !picked.has(p));
-          await runOcrBatchOnPages(nextBatch, renderedPages, scheduler, pages, false);
         }
 
         // High-precision upscale pass STRICTLY on detected PO table page(s) when needed for crisp small-font digits
         const finalPoPages = pages.filter(
           (p) => p && p.source === 'OCR' && scoreRencotekPoPage(p.rawText).isRencotekPo && scoreRencotekPoPage(p.rawText).hasItemsTable
         );
-        if (finalPoPages.length > 0 && finalPoPages.length <= 3 && Date.now() - ocrStartedAt < OCR_WALL_BUDGET_MS) {
+        if (
+          finalPoPages.length > 0 &&
+          finalPoPages.length <= 3 &&
+          !signal?.aborted &&
+          Date.now() - ocrStartedAt < OCR_WALL_BUDGET_MS
+        ) {
           const pagesNeedingCrisp = finalPoPages.filter((p) => {
             const parsed = parsePoItemsFromLines(p.lines, { project: '', assetNo: '', equipment: '', deliveryDate: '' });
             const hasSuspiciousNum = parsed.some(
@@ -718,24 +894,22 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
             return hasSuspiciousNum || parsed.length === 0;
           });
           if (pagesNeedingCrisp.length > 0) {
-            await runOcrBatchOnPages(
-              pagesNeedingCrisp.map((p) => p.pageNumber),
-              renderedPages,
-              scheduler,
-              pages,
-              true
-            );
+            const crispNums = pagesNeedingCrisp.map((p) => p.pageNumber);
+            await ensureHiResRendered(crispNums);
+            await runOcrBatchOnPages(crispNums, renderedHiResPages, scheduler, pages, true);
           }
         }
-      } catch (err) {
-        console.warn('[PO Local OCR] Fallback warning:', err);
+      } catch (err: any) {
+        if (!signal?.aborted) {
+          console.warn('[PO Local OCR] Fallback warning:', err?.message || err);
+        }
         resetOcrScheduler();
       } finally {
         try {
           fs.rmSync(tmpDir, { recursive: true, force: true });
         } catch {}
       }
-    });
+    }, signal);
   }
 
   return pages.filter(Boolean);
@@ -1758,8 +1932,9 @@ function parsePoItemsFromPages(
 export async function extractPoFromPdfLocally(params: {
   pdfBuffer: Buffer;
   fileName: string;
+  signal?: AbortSignal;
 }): Promise<LocalPdfExtractionResult> {
-  const pages = await extractTextPerPage(params.pdfBuffer);
+  const pages = await extractTextPerPage(params.pdfBuffer, params.signal);
 
   // Strictly isolate RENCOTEK PO page(s) and IGNORE all other pages (Terms & Conditions, Quotations, RDAs, etc.)
   const rawRencotekPoPages = pages.filter((p) => scoreRencotekPoPage(p.rawText).isRencotekPo);

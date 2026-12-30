@@ -236,18 +236,24 @@ export function registerPoRoutes(app: Express, deps: PoRoutesDeps): void {
 
         const safeFileName = path.basename(rawFileName || 'po.pdf').slice(0, 180) || 'po.pdf';
 
-        const extracted = await Promise.race([
-          extractPoFromPdfLocally({
+        const extractAbort = new AbortController();
+        const extractTimer = setTimeout(() => extractAbort.abort(), 110000);
+        const onResClose = () => {
+          if (!res.writableFinished) extractAbort.abort();
+        };
+        res.on('close', onResClose);
+
+        let extracted;
+        try {
+          extracted = await extractPoFromPdfLocally({
             pdfBuffer,
             fileName: safeFileName,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () => reject(new Error('Tempo limite excedido ao processar o PDF da PO. Tente um PDF com menos páginas.')),
-              115000
-            )
-          ),
-        ]);
+            signal: extractAbort.signal,
+          });
+        } finally {
+          clearTimeout(extractTimer);
+          res.off('close', onResClose);
+        }
 
         // Match extracted items against all existing RDAs (cached by master contentHash)
         const master = deps.getCachedOrFreshMasterData();
