@@ -212,11 +212,12 @@ function scoreRencotekPoPage(rawText: string): {
   // Penalize legal Terms & Conditions pages when they lack actual PO table/header markers
   const legalHits = (
     u.match(
-      /\b(GENERAL\s+CONDITIONS|TERMS\s+AND\s+CONDITIONS|CONDITIONS\s+OF\s+PURCHASE|FORCE\s+MAJEURE|INDEMNITY|JURISDICTION|ARBITRATION|CONFIDENTIALITY|LIQUIDATED\s+DAMAGES|TERMINATION|CONDI[ÇC][ÕO]ES\s+GERAIS|ARTIGO\s+\d+|CLAUSE\s+\d+)\b/g
+      /\b(GENERAL\s+CONDITIONS|TERMS\s+AND\s+CONDITIONS|CONDITIONS\s+OF\s+PURCHASE|FORCE\s+MAJEURE|INDEMNITY|JURISDICTION|ARBITRATION|CONFIDENTIALITY|LIQUIDATED\s+DAMAGES|TERMINATION|CONDI[ÇC][ÕO]ES\s+GERAIS|ARTIGO\s+\d+|ARTICLE\s+\d+|CLAUSE\s+\d+)\b/g
     ) || []
   ).length;
-  if (legalHits >= 2 && !hasPoNumLabel && !hasTagIdHeader && !hasRencotekItemSignals) {
-    score -= 8;
+  const isLegalOnly = legalHits >= 2 && !hasItemsTable && !hasRencotekItemSignals;
+  if (isLegalOnly) {
+    score -= 10;
   }
 
   // Penalize standalone quotations / proformas (note: RENCOTEK PO has "QUOTATION REFERENCE :", so ignore that label)
@@ -241,9 +242,10 @@ function scoreRencotekPoPage(rawText: string): {
   }
 
   const isRencotekPo =
-    score >= 7 ||
-    (hasPoNumLabel && (hasDeliveryPlace || hasXmlCode || hasRencotek || hasTagIdHeader)) ||
-    (hasTagIdHeader && (hasRencotek || hasDiscPrice || hasRencotekItemSignals));
+    !isLegalOnly &&
+    (score >= 7 ||
+      (hasPoNumLabel && (hasDeliveryPlace || hasXmlCode || hasRencotek || hasTagIdHeader)) ||
+      (hasTagIdHeader && (hasRencotek || hasDiscPrice || hasRencotekItemSignals)));
 
   return { score, isRencotekPo, hasPoHeaderBlock, hasItemsTable, pageFrac };
 }
@@ -422,9 +424,8 @@ function hasCompleteRencotekPoCaptured(pages: PageExtractedText[], pendingPages:
   const poPages = pages.filter((p) => p && p.rawText.trim() && scoreRencotekPoPage(p.rawText).isRencotekPo);
   if (poPages.length === 0) return false;
 
-  const poLines = poPages.flatMap((p) => p.lines);
   const header = extractRencotekHeader(poPages);
-  const items = parsePoItemsFromLines(poLines, {
+  const items = parsePoItemsFromPages(poPages, {
     project: header.project,
     assetNo: '',
     equipment: '',
@@ -433,35 +434,32 @@ function hasCompleteRencotekPoCaptured(pages: PageExtractedText[], pendingPages:
 
   if (!header.poNo || items.length === 0) return false;
 
-  // Check if any detected PO page says it starts/continues on an un-OCR'd adjacent page
   const firstPoPageNum = poPages[0].pageNumber;
   const lastPoPageNum = poPages[poPages.length - 1].pageNumber;
   const firstSig = scoreRencotekPoPage(poPages[0].rawText);
 
-  // If the first detected PO page has the full header block (PURCHASE ORDER NUMBER + SUPPLIER)
-  // AND there are no un-OCR'd pages strictly between detected PO pages, check if a trailing continuation could exist
+  // If any un-OCR'd page sits strictly between detected PO pages, keep scanning
   const hasGapBetweenPoPages = pendingPages.some((p) => p > firstPoPageNum && p < lastPoPageNum);
   if (hasGapBetweenPoPages) return false;
 
-  // If the last PO page indicates "PAG. X / X" (or X == total) and we have the PO header block, we're done!
-  const lastSig = scoreRencotekPoPage(poPages[poPages.length - 1].rawText);
-  if (firstSig.hasPoHeaderBlock && lastSig.pageFrac && lastSig.pageFrac.current === lastSig.pageFrac.total) {
-    return true;
-  }
-
-  // If there are no pending pages immediately after lastPoPageNum (e.g. lastPoPageNum is the last page of the PDF)
-  // and firstSig already has the full PO header block, we have the complete PO!
-  const hasNextPending = pendingPages.some((p) => p === lastPoPageNum + 1);
-  if (firstSig.hasPoHeaderBlock && !hasNextPending) {
-    return true;
-  }
-
-  // Also stop if totals are already present on the captured PO pages
+  // If a PO page sits at the end (e.g. PAG. 4/4) and we haven't checked the immediately preceding page yet,
+  // check page (firstPoPageNum - 1) unless totals are already present and page 1..firstPoPageNum-1 were already scanned or it's page 1
   const poText = poPages.map((p) => p.rawText).join('\n');
   const hasTotals = /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL)\b/i.test(
     poText
   );
-  return firstSig.hasPoHeaderBlock && hasTotals;
+
+  // Check if page immediately adjacent to detected PO (prev if multi-page, or next if starting at p1) is still pending
+  const hasNextPending = pendingPages.some((p) => p === lastPoPageNum + 1);
+  if (hasNextPending) return false;
+
+  const hasPrevPending = firstPoPageNum > 1 && pendingPages.some((p) => p === firstPoPageNum - 1);
+  if (hasPrevPending && !hasTotals) {
+    // One adjacent backward check ensures we never miss a 2-page PO (e.g. PAG. 3/4 + 4/4) while skipping pages 1..N-2
+    return false;
+  }
+
+  return firstSig.hasPoHeaderBlock || hasTotals;
 }
 
 async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[]> {
@@ -541,15 +539,13 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
     let wave1Pages: number[];
     let remainingPages: number[];
 
-    if (cappedOcrPages.length <= OCR_WAVE_1_LIMIT) {
+    if (cappedOcrPages.length <= 2) {
       wave1Pages = [...cappedOcrPages];
       remainingPages = [];
     } else {
-      // Probe BOTH start (p1, p2) AND end (last-1, last) because RENCOTEK POs are often at the end (e.g. PAG. 4/4) or start!
+      // Probe [first, last] first on our 2 parallel workers (~1.5-2.5s) because RENCOTEK POs sit either at start or end (e.g. PAG. 4/4)!
       const probeSet = new Set<number>([
         cappedOcrPages[0],
-        cappedOcrPages[1],
-        cappedOcrPages[cappedOcrPages.length - 2],
         cappedOcrPages[cappedOcrPages.length - 1],
       ]);
       wave1Pages = [...probeSet].sort((a, b) => a - b);
@@ -568,7 +564,7 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
 
       let waveIdx = 2;
       while (remainingPages.length > 0 && !hasCompleteRencotekPoCaptured(pages, remainingPages)) {
-        // Prioritize pages adjacent to any already-detected PO page
+        // Prioritize pages directly adjacent to any already-detected PO page
         const poPageNums = pages
           .filter((p) => p && scoreRencotekPoPage(p.rawText).isRencotekPo)
           .map((p) => p.pageNumber);
@@ -580,10 +576,11 @@ async function extractTextPerPage(pdfBuffer: Buffer): Promise<PageExtractedText[
             const distB = Math.min(...poPageNums.map((pn) => Math.abs(pn - b)));
             return distA - distB || b - a;
           });
-          nextBatch = sortedByProximity.slice(0, OCR_WAVE_1_LIMIT).sort((a, b) => a - b);
+          // Only probe the 1-2 closest adjacent pages to confirm boundaries without OCR'ing T&C pages
+          nextBatch = sortedByProximity.slice(0, 2).sort((a, b) => a - b);
         } else {
-          // Work backwards from end (since T&Cs are usually pages 1..3 and PO is last)
-          nextBatch = remainingPages.slice(-OCR_WAVE_1_LIMIT);
+          // Work backwards in pairs from end (since T&Cs are typically earlier pages and PO is near end)
+          nextBatch = remainingPages.slice(-2);
         }
 
         const picked = new Set(nextBatch);
@@ -900,10 +897,10 @@ function extractRencotekHeader(pages: PageExtractedText[]): {
 function isLikelyHeaderOrFooterLine(line: string): boolean {
   const u = line.toUpperCase();
   return (
-    /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|VAT\s+AMOUNT|VALOR\s+DO\s+IVA|BANK\s+DETAILS|DADOS\s+BANC[ÁA]RIOS|IBAN|SWIFT|NIB|TERMS\s+AND\s+CONDITIONS|CONDI[ÇC][ÕO]ES\s+GERAIS)\b/.test(
+    /\b(SUBTOTAL|SUB-TOTAL|TOTAL\s+SEM\s+IVA|TOTAL\s+EXCL|GRAND\s+TOTAL|TOTAL\s+GERAL|TOTAL\s+COM\s+IVA|TOTAL\s+INCL|VAT\s+AMOUNT|VALOR\s+DO\s+IVA|BANK\s+DETAILS|DADOS\s+BANC[ÁA]RIOS|IBAN|SWIFT|NIB|TERMS\s+AND\s+CONDITIONS|CONDI[ÇC][ÕO]ES\s+GERAIS|AUTHORIZED\s+(?:BY|SIGNATURE)|APPROVED\s+BY|ASSINATURA|PLEASE\s+CONFIRM|INVOICE\s+TO|BILL\s+TO)\b/.test(
       u
     ) ||
-    /^(?:IVA|VAT|V\.A\.T\.|IMPOSTO|PO\s*NO|PO\s*DATE|DATA\s*(?:DA\s*)?PO|SUPPLIER|VENDOR|FORNECEDOR|NUIT|NIF|BUYER|COMPRADOR|WARRANTY|JOB|PACKAGE|XML\s*CODE|PAYMENT\s*TERMS|QUOTATION\s*REFERENCE|INCOTERMS|DELIVERY\s*PLACE|TECHNICIAN|EXPEDITER|CLIENT)\b/i.test(
+    /^(?:IVA|VAT|V\.A\.T\.|IMPOSTO|PO\s*NO|PO\s*DATE|DATA\s*(?:DA\s*)?PO|SUPPLIER|VENDOR|FORNECEDOR|NUIT|NIF|BUYER|COMPRADOR|WARRANTY|JOB|PACKAGE|XML\s*CODE|PAYMENT\s*TERMS|QUOTATION\s*REFERENCE|INCOTERMS|DELIVERY\s*PLACE|TECHNICIAN|EXPEDITER|CLIENT|NOTES|OBSERVATIONS|OBSERVA[ÇC][ÕO]ES|IMPORTANT)\b/i.test(
       u
     ) ||
     /^(?:PAG\.?|PAGE|P[ÁA]GINA)\s*\d+\s*[\/|]\s*\d+/i.test(u)
@@ -1007,7 +1004,9 @@ function parseRencotekPipeDetailBlock(
   const meaningfulLines: string[] = [];
   let nonPipePrefixDesc = '';
 
+  let reachedScopeEnd = false;
   for (const raw of detailLines) {
+    if (reachedScopeEnd) break;
     const clean = raw.replace(/^[|;:'`.,!\s]+|[|;:'`!\s]+$/g, '').trim();
     if (!clean) continue;
     const alnumCount = (clean.match(/[A-Za-z0-9]/g) || []).length;
@@ -1024,6 +1023,9 @@ function parseRencotekPipeDetailBlock(
     }
 
     meaningfulLines.push(clean);
+    if (/\bPurchase\s+Scope\s*:/i.test(clean)) {
+      reachedScopeEnd = true;
+    }
   }
 
   // Merge wrapped detail lines carefully (preserving `|` separators)
@@ -1589,6 +1591,23 @@ function parsePoItemsFromLines(
   return parseGenericPoItemsFromLines(lines, headerDefaults);
 }
 
+function parsePoItemsFromPages(
+  pages: PageExtractedText[],
+  headerDefaults: { project: string; assetNo: string; equipment: string; deliveryDate: string }
+): PoExtractedItem[] {
+  const combined: PoExtractedItem[] = [];
+  for (const page of pages) {
+    const pageItems = parsePoItemsFromLines(page.lines, headerDefaults);
+    for (const item of pageItems) {
+      combined.push({
+        ...item,
+        lineIndex: combined.length + 1,
+      });
+    }
+  }
+  return combined;
+}
+
 export async function extractPoFromPdfLocally(params: {
   pdfBuffer: Buffer;
   fileName: string;
@@ -1602,7 +1621,16 @@ export async function extractPoFromPdfLocally(params: {
       ? rencotekPoPages
       : pages.filter((p) => classifyPage(p.rawText).isPo);
 
-  const selectedPoPages = genericPoPages.length > 0 ? genericPoPages : pages;
+  // If no explicit PO page was detected, reject legal T&C / Quotation / RDA pages and require at least header or items table signals
+  const selectedPoPages =
+    genericPoPages.length > 0
+      ? genericPoPages
+      : pages.filter((p) => {
+          const cls = classifyPage(p.rawText);
+          const sig = scoreRencotekPoPage(p.rawText);
+          return !cls.isQuotation && !cls.isRda && sig.score >= 2 && (sig.hasPoHeaderBlock || sig.hasItemsTable);
+        });
+
   const ignoredCount = Math.max(0, pages.length - selectedPoPages.length);
 
   const usedOcr = selectedPoPages.some((p) => p.source === 'OCR');
@@ -1613,7 +1641,7 @@ export async function extractPoFromPdfLocally(params: {
   const poLines = selectedPoPages.flatMap((p) => p.lines);
   const focusNote =
     ignoredCount > 0
-      ? `[Leitura focada apenas na PO (Pág. ${selectedPoPages.map((p) => p.pageNumber).join(', ')}) — ${ignoredCount} página(s) ignorada(s)]\n\n`
+      ? `[Leitura focada apenas na PO (Pág. ${selectedPoPages.map((p) => p.pageNumber).join(', ') || 'nenhuma'}) — ${ignoredCount} página(s) ignorada(s)]\n\n`
       : '';
   const focusedText =
     focusNote +
@@ -1623,32 +1651,27 @@ export async function extractPoFromPdfLocally(params: {
 
   const hdr = extractRencotekHeader(selectedPoPages);
   let poNo = hdr.poNo;
-  if (!poNo) {
+  if (!poNo && selectedPoPages.length > 0) {
     const fnameMatch = params.fileName.match(/(PO[\-_]?\d{3,12}(?:[\-_]\d{1,6})?)/i);
     if (fnameMatch?.[1]) poNo = fnameMatch[1].toUpperCase();
   }
 
-  const items = parsePoItemsFromLines(poLines, {
+  const items = parsePoItemsFromPages(selectedPoPages, {
     project: hdr.project,
     assetNo: '',
     equipment: '',
     deliveryDate: hdr.deliveryDate,
   });
 
-  // Derive header-level RDA, Asset, Equipment, and Delivery Date strictly from the PO page(s) & items
-  const allPoRdaRefs = extractRdaRefsFromText(poLines.join(' '));
-  const rdaNo =
-    allPoRdaRefs[0]?.canonical ||
-    (items.find((it) => it.rdaRef)?.rdaRef ? extractRdaRefsFromText(items.find((it) => it.rdaRef)!.rdaRef)[0]?.canonical || '' : '');
+  // Derive RDA, Asset, Equipment, and Delivery Date STRICTLY from parsed material items (never from page-level noise/addresses)
+  const itemRdaRefs = items
+    .map((it) => it.rdaRef)
+    .filter(Boolean)
+    .flatMap((raw) => extractRdaRefsFromText(raw));
+  const rdaNo = itemRdaRefs[0]?.canonical || '';
 
-  const assetNo =
-    items.find((it) => it.assetNo)?.assetNo ||
-    extractFirstMatch(poLines, [/(?:ASSET\s*(?:NO\.?|N[º°])?|FLEET\s*(?:NO\.?|N[º°])?|MATR[ÍI]CULA)\s*[:\-]?\s*([A-Z0-9\-\/]{2,20})/i]);
-
-  const equipment =
-    items.find((it) => it.equipment)?.equipment ||
-    extractFirstMatch(poLines, [/(?:EQUIPMENT|EQUIPAMENTO|MACHINE|M[ÁA]QUINA|MODELO?)\s*[:\-]\s*(.{3,50})/i]);
-
+  const assetNo = items.find((it) => it.assetNo)?.assetNo || '';
+  const equipment = items.find((it) => it.equipment)?.equipment || '';
   const deliveryDate = hdr.deliveryDate || items.find((it) => it.deliveryDate)?.deliveryDate || '';
 
   const subRes = extractLabeledAmount(
@@ -1718,7 +1741,7 @@ export async function extractPoFromPdfLocally(params: {
       vatRate,
       totalInclVat,
       documentsDetected: {
-        hasPo: true,
+        hasPo: selectedPoPages.length > 0,
         hasQuotation: false,
         hasRdaForm: Boolean(rdaNo),
         pageCount: selectedPoPages.length,
